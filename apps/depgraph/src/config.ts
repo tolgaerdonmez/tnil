@@ -540,6 +540,7 @@ ${Object.entries(a.drift).map(([key, v]) => `#   ${key}: ${v}`).join('\n')}
 # How tnil runs its LLM stages; tnil's flags win over these keys. Providers: ${AI_PROVIDERS.join(', ')}.
 # A repository that selects claude-code or a model outside OpenRouter here runs on the Claude plan or credential of
 # whoever runs tnil, so tnil asks that person once per repository, unless their own config or flag selects it too.
+# Their own budgetUsd wins over this one; without one, tnil also asks before a budgetUsd above the default.
 # llm:
 #   enabled: true
 #   reference: false

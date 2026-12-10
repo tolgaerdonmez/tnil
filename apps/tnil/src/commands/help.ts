@@ -74,6 +74,8 @@ your own use on your own machine; for a service or shared CI use an Anthropic AP
 the next calls would bill paid extra usage, tnil pauses every Claude session and asks whether to continue; with no
 terminal the answer is no and the report is partial. A repository's .tnil that selects claude-code, or a model
 that is not openrouter-env/..., is asked about once per repository, unless your own config or a flag selects it too.
+Your own budget (flag or config) wins over the repository's; without one, a repository budget above the default is
+asked about once per repository, and with no yes the default applies.
 
 Score: each finding's score is depgraph's activity x badness, two percentiles within this repository, 0 to 1.
 0.5 needs both at about 0.71, roughly the top 30% on both axes. Scores of different kinds are not strictly on

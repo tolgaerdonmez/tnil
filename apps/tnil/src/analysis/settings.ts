@@ -9,7 +9,9 @@
  * --ai-provider, --model and --role-model turn them on even where a config says `enabled: false`.
  *
  * A budget is money of one provider (claude-code: an estimate against the plan), so a config's `budgetUsd` counts only
- * when the run uses the provider that config selects (or, selecting none, inherits from below it).
+ * when the run uses the provider that config selects (or, selecting none, inherits from below it). It is also the user's
+ * money, so their own budget wins over the repository's, and without one the repository's may exceed the provider's
+ * default only after the user's confirmation.
  *
  * A repository's file alone must not put a run on the Claude plan or another credential of whoever runs tnil: when only
  * the repository's file selects claude-code, or names a model of a provider other than OpenRouter, tnil asks once per
@@ -71,6 +73,8 @@ export interface LlmSettings {
     sources: { provider: Source; models: Record<Role, Source>; budgetUsd: Source; maxParallelSubagents: Source; enabled: Source; reference: Source };
     /** True when only the repository's file picks claude-code or a model outside OpenRouter: the run may use it only after the user's confirmation. */
     needsTrust: boolean;
+    /** True when the budget is the repository's and above the provider's default: it counts only after the user's confirmation. */
+    budgetNeedsTrust: boolean;
     notes: string[];
 }
 
@@ -132,10 +136,11 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
         for (const [src, c] of layers) if (c[key] !== undefined) return [c[key] as T, src];
         return [fallback, 'default'];
     };
-    const configBudget = layers.find(([, c], i) => c.budgetUsd !== undefined && (layers.slice(i).map(([, l]) => selectedProvider(l)).find(Boolean) ?? 'openrouter') === provider);
+    const [repoBudget, userBudget] = layers.map(([, c], i) => ((layers.slice(i).map(([, l]) => selectedProvider(l)).find(Boolean) ?? 'openrouter') === provider ? c.budgetUsd : undefined));
     const [budgetUsd, budgetSource]: [number, Source] = flags.budgetUsd !== undefined ? [flags.budgetUsd, 'flag']
-        : configBudget ? [configBudget[1].budgetUsd!, configBudget[0]]
-            : [defaults.budgetUsd, 'default'];
+        : userBudget !== undefined ? [userBudget, 'user']
+            : repoBudget !== undefined ? [repoBudget, 'repo']
+                : [defaults.budgetUsd, 'default'];
     const [maxParallel, parallelSource] = first<number | null>(flags.maxParallelSubagents, 'maxParallelSubagents', null);
     const asked = !!(flags.reference || flags.provider || flags.model || roleFlags.length);
     const [enabled, enabledSource] = first<boolean>(flags.llm ?? (asked ? true : undefined), 'enabled', true);
@@ -148,10 +153,11 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
     const ownModels = [flags.model, ...Object.values(flags.roleModels ?? {}), user.model, ...Object.values(user.models ?? {})].filter((m) => m !== undefined);
     const userSelects = [flags.provider, user.provider, ...ownModels.map(providerOf)].includes(provider);
     const needsTrust = enabled && provider !== 'openrouter' && !userSelects;
+    const budgetNeedsTrust = enabled && budgetSource === 'repo' && budgetUsd > defaults.budgetUsd;
     return {
         enabled, explicit, reference, provider, models, budgetUsd, maxParallelSubagents: maxParallel,
         sources: { provider: providerSource, models: modelSources, budgetUsd: budgetSource, maxParallelSubagents: parallelSource, enabled: enabledSource, reference: referenceSource },
-        needsTrust, notes,
+        needsTrust, budgetNeedsTrust, notes,
     };
 }
 
@@ -179,19 +185,22 @@ export function userConfigDir(env: Record<string, string | undefined> = process.
 
 const TRUST_FILE = 'trusted-repositories.json';
 
-/** Per provider, the repository roots the user allowed it for, with the time of the yes. */
+/** The trust entry of a repository's raised budget; a provider name has no space, so none collides with it. */
+export const RAISED_BUDGET = 'raised budget';
+
+/** Per provider (and RAISED_BUDGET), the repository roots the user allowed it for, with the time of the yes. */
 type TrustFile = Record<string, Record<string, string>>;
 
 function readTrust(dir: string): TrustFile {
     try { return JSON.parse(readFileSync(path.join(dir, TRUST_FILE), 'utf8')) as TrustFile; } catch { return {}; }
 }
 
-/** Whether the user confirmed once that this repository's .tnil may select the provider. */
+/** Whether the user confirmed once that this repository's .tnil may select the provider (or raise the budget). */
 export function isTrusted(root: string, provider: string, dir = userConfigDir()): boolean {
     return !!readTrust(dir)[provider]?.[root];
 }
 
-/** Remembers the user's yes for this repository and provider. */
+/** Remembers the user's yes for this repository and provider (or raised budget). */
 export function trust(root: string, provider: string, dir = userConfigDir()): void {
     const t = readTrust(dir);
     t[provider] = { ...(t[provider] ?? {}), [root]: new Date().toISOString() };

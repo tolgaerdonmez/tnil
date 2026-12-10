@@ -283,6 +283,32 @@ test("a repository's .tnil that names a model outside OpenRouter needs the user'
     assert.equal(isTrusted(t.root, 'claude-code'), false);
 });
 
+const noAgent = existsSync(path.join(REPO_ROOT, 'apps', 'arch-agent', 'node_modules')) ? skip : 'apps/arch-agent/node_modules is missing (npm ci)';
+
+test("a repository's budget above the default needs the user's yes once; without it the stage gets $1", { skip: noAgent }, async () => {
+    const clone = path.join(tmp, 'budget-repo');
+    execFileSync('git', ['clone', '-q', repo, clone]);
+    mkdirSync(path.join(clone, '.tnil'), { recursive: true });
+    writeFileSync(path.join(clone, '.tnil', 'registry.yml'), '');
+    writeFileSync(path.join(clone, '.tnil', 'config.yml'), 'version: 1\nllm:\n  model: openrouter-env/openai/gpt-6-sol\n  budgetUsd: 500\n');
+    const t = await resolveTarget({ directory: clone });
+    const asked: string[] = [];
+    const warnings: string[] = [];
+    const run = (confirm?: boolean) => llmSettings(t, options({ directory: clone, llm: {}, ...(confirm === undefined ? {} : { confirm: async (q: string) => { asked.push(q); return confirm; } }) }), warnings);
+    await withEnv({ OPENROUTER_API_KEY: 'test-key' }, async () => {
+        for (const answer of [undefined, false]) {
+            const s = await run(answer);
+            assert.deepEqual([s?.budgetUsd, s?.models.reviewer], [1, 'openrouter-env/openai/gpt-6-sol']);
+        }
+        assert.match(warnings[0], /asks for \$500 per LLM stage, which was not confirmed \(no terminal to ask on\), so each stage is capped at \$1/);
+        assert.equal(asked.length, 1);
+        assert.match(asked[0], /raises the budget of each LLM stage to \$500/);
+        assert.equal((await run(true))?.budgetUsd, 500);
+        assert.equal((await run())?.budgetUsd, 500, 'remembered for this repository');
+        assert.equal(asked.length, 2);
+    });
+});
+
 test("the stages' question about paid extra usage: asked on tnil's terminal, no without one", async () => {
     const ask = async (confirm: ((q: string) => Promise<boolean>) | undefined) => {
         const dir = path.join(tmp, `ask-${++n}`);

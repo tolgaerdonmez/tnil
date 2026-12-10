@@ -98,7 +98,7 @@ The group loader does not run. The [pipeline README](../pipeline/README.md) has 
 
 ### LLM stages
 
-How tnil runs its LLM stages comes from, key by key, the first of: a flag of `tnil check`, the `llm:` section of the repository's `.tnil/config.yml`, the `llm:` section of your own `${XDG_CONFIG_HOME:-~/.config}/tnil/config.yml` (only `version` and `llm:` there), the built-in default.
+How tnil runs its LLM stages comes from, key by key, the first of: a flag of `tnil check`, the `llm:` section of the repository's `.tnil/config.yml`, the `llm:` section of your own `${XDG_CONFIG_HOME:-~/.config}/tnil/config.yml` (only `version` and `llm:` there), the built-in default. The one exception is `budgetUsd`, which is your money: yours wins over the repository's.
 An unknown key or a wrong type in either file is an error (exit 2).
 
 ```yaml
@@ -116,6 +116,7 @@ llm:
 A model belongs to the provider its id names: `openrouter-env/...` is openrouter, `claude-code/...` is claude-code, and any other id (`anthropic/...`) is its own provider, run on pi with your credential for it and reported under its name (pi's own `openrouter/...` as `pi-openrouter`); a configured model of another provider than the one in use is left out with a note, while a `--model` or `--role-model` flag of another provider is a usage error (exit 2).
 `--reference`, `--ai-provider`, `--model` and `--role-model` turn the LLM stages on even where a file says `enabled: false`.
 A file's `budgetUsd` counts only when the run uses the provider that file selects (a file that selects none takes the one below it: your config, then the default); otherwise, for example with `--ai-provider` or an unconfirmed claude-code, the provider's default budget applies unless a flag or another file sets one for it.
+When neither a flag nor your config sets the budget and the repository's file asks for more than the provider's default per stage ($1; claude-code $10), tnil asks once per repository on the terminal and remembers a yes; with no terminal, or after a no, the default applies. The repository's choice of model stays.
 The progress output names the provider, the models and the budget in use, and the JSON report's `options.aiProvider` says which provider ran (`null` when no LLM stage ran).
 
 | Provider | Models | Budget per stage | Needs |

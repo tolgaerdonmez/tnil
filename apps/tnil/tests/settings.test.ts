@@ -32,12 +32,12 @@ test('claude-code: Haiku for reviewers, mappers, finder, orchestrator and assign
     assert.equal(s.needsTrust, false, 'a flag is the user\'s own choice');
 });
 
-test('precedence: flag > repository > user > default, key by key', () => {
+test('precedence: flag > repository > user > default, key by key; for the budget yours wins over the repository\'s', () => {
     const repo = { budgetUsd: 3, maxParallelSubagents: 4, models: { reducer: 'openrouter-env/openai/gpt-6-sol' } };
     const user = { budgetUsd: 5, maxParallelSubagents: 2, reference: true, model: 'openrouter-env/anthropic/claude-haiku-5.5' };
     const s = resolveLlm({ maxParallelSubagents: 1 }, repo, user);
-    assert.equal(s.budgetUsd, 3);
-    assert.equal(s.sources.budgetUsd, 'repo');
+    assert.equal(s.budgetUsd, 5);
+    assert.equal(s.sources.budgetUsd, 'user');
     assert.equal(s.maxParallelSubagents, 1);
     assert.equal(s.reference, true);
     assert.equal(s.sources.reference, 'user');
@@ -131,6 +131,23 @@ test("every key of the generated config template's llm: section takes effect", (
     const llm = loadLlmFile(file) as LlmConfig;
     assert.equal(llm.provider, 'openrouter');
     assert.deepEqual(resolveLlm({}, llm).notes, []);
+});
+
+test("your own budget wins; a repository budget above the default needs your confirmation only without one", () => {
+    const repo = { model: 'openrouter-env/openai/gpt-6-sol', budgetUsd: 500 };
+    const alone = resolveLlm({}, repo);
+    assert.deepEqual([alone.budgetUsd, alone.budgetNeedsTrust, alone.needsTrust], [500, true, false]);
+    for (const [flags, user, budget] of [[{}, { budgetUsd: 1 }, 1], [{}, { budgetUsd: 900 }, 900], [{ budgetUsd: 3 }, {}, 3], [{ budgetUsd: 3 }, { budgetUsd: 1 }, 3]] as const) {
+        const s = resolveLlm(flags, repo, user);
+        assert.deepEqual([s.budgetUsd, s.budgetNeedsTrust, s.models.reviewer], [budget, false, repo.model]);
+    }
+    assert.equal(resolveLlm({}, repo, { provider: 'claude-code', budgetUsd: 20 }).budgetNeedsTrust, true, 'your claude-code budget is not one for OpenRouter');
+    assert.equal(resolveLlm({}, { budgetUsd: 1 }).budgetNeedsTrust, false);
+    assert.equal(resolveLlm({}, { budgetUsd: 0.5 }).budgetNeedsTrust, false);
+    assert.equal(resolveLlm({}, {}, { budgetUsd: 50 }).budgetNeedsTrust, false);
+    assert.equal(resolveLlm({ llm: false }, repo).budgetNeedsTrust, false);
+    assert.equal(resolveLlm({ provider: 'claude-code' }, { provider: 'claude-code', budgetUsd: 10 }).budgetNeedsTrust, false);
+    assert.equal(resolveLlm({ provider: 'claude-code' }, { provider: 'claude-code', budgetUsd: 11 }).budgetNeedsTrust, true);
 });
 
 const API = 'anthropic/claude-opus-5-5';
