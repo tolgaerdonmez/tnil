@@ -36,7 +36,8 @@ model key), and --no-llm leaves them out: then the run uses no LLM, no key and n
       --lint-findings <f>  use an existing lint findings.json instead of running the aggregator
 
 LLM stages (each also an llm: key of .tnil/config.yml or of \${XDG_CONFIG_HOME:-~/.config}/tnil/config.yml;
-a flag wins over the repository's file, which wins over yours):
+a flag wins over the repository's file, which wins over yours. --reference, --ai-provider, --model and
+--role-model turn the stages on even with llm.enabled: false):
       --no-llm             leave out the LLM stages (llm.enabled: false)
       --reference          also run the arch-reference-agent swarm, which designs the reference architecture; its
                            ranked fixes (with the reviewers' findings) feed Fix first (llm.reference)
@@ -55,8 +56,6 @@ a flag wins over the repository's file, which wins over yours):
                            at most n LLM sessions of a stage at once (default: each stage's own, e.g. 6 reviewers,
                            15 mappers) (llm.maxParallelSubagents)
       --scope <part>       part of the modules file the LLM stages review (default server)
-      --llm                accepted for one release and does nothing more than ask for the LLM stages, which run
-                           by default; a missing prerequisite is then an error
 
       --history-months <n> git history window; 0 turns history off (default 12)
       --name <name>        name used to find the configuration files (default: from the origin remote)

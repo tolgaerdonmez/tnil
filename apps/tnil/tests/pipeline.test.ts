@@ -195,9 +195,9 @@ test('a failing tool rejects with exit code 1 and its last output lines in the l
 });
 
 test('LLM stages asked for explicitly: a missing prerequisite is a usage error', { skip }, async () => {
-    await assert.rejects(runAnalysis(options({ llm: { llm: true } })), (e) => e instanceof TnilError && e.exitCode === 2 && /rule registry/.test(e.message));
+    await assert.rejects(runAnalysis(options({ llm: { provider: 'openrouter' } })), (e) => e instanceof TnilError && e.exitCode === 2 && /rule registry/.test(e.message));
     await withEnv({ OPENROUTER_API_KEY: undefined }, async () => {
-        await assert.rejects(runAnalysis(options({ llm: { llm: true }, name: 'artemis' })), (e) => e instanceof TnilError && e.exitCode === 2 && /OPENROUTER_API_KEY/.test(e.message));
+        await assert.rejects(runAnalysis(options({ llm: { model: 'openrouter-env/openai/gpt-6-luna' }, name: 'artemis' })), (e) => e instanceof TnilError && e.exitCode === 2 && /OPENROUTER_API_KEY/.test(e.message));
         await assert.rejects(runAnalysis(options({ llm: { provider: 'openrouter' }, name: 'artemis' })), (e) => e instanceof TnilError && e.exitCode === 2 && /OPENROUTER_API_KEY/.test(e.message));
     });
 });

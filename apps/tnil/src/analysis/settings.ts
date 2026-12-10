@@ -5,7 +5,11 @@
  * Each setting comes from the first of: a flag of `tnil check`, the `llm:` section of the repository's
  * .tnil/config.yml, the `llm:` section of the user's own config (${XDG_CONFIG_HOME:-~/.config}/tnil/config.yml), the
  * built-in default. The LLM stages are on by default; missing prerequisites (a key, a rule registry) then skip them with
- * a warning, unless the run asked for them explicitly (a flag or `enabled: true`), where they are an error.
+ * a warning, unless the run asked for them explicitly (a flag or `enabled: true`), where they are an error. --reference,
+ * --ai-provider, --model and --role-model turn them on even where a config says `enabled: false`.
+ *
+ * A budget is money of one provider (claude-code: an estimate against the plan), so a config's `budgetUsd` counts only
+ * when the run uses the provider that config selects (or, selecting none, inherits from below it).
  *
  * A repository's file alone must not put a run on the Claude plan of whoever runs tnil: when only the repository's
  * file selects claude-code, tnil asks once per repository on the terminal (and remembers a yes), or, with no terminal,
@@ -14,6 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { TnilError } from '../contract.ts';
 
 export const ROLES = ['reviewer', 'orchestrator', 'mapper', 'reducer', 'assigner', 'finder', 'synthesizer'] as const;
 export type Role = typeof ROLES[number];
@@ -41,8 +46,8 @@ export interface LlmConfig {
 
 /** The LLM flags of `tnil check`; undefined: not given. */
 export interface LlmFlags {
-    /** true: --llm (kept for one release; the stages are on by default), false: --no-llm. */
-    llm?: boolean;
+    /** false: --no-llm. */
+    llm?: false;
     reference?: boolean;
     provider?: Provider;
     model?: string;
@@ -71,6 +76,8 @@ export interface LlmSettings {
 /** The provider a model id belongs to: claude-code/... runs on the Claude Agent SDK, anything else on pi. */
 export const providerOf = (model: string): Provider => (model.startsWith('claude-code/') ? 'claude-code' : 'openrouter');
 
+const selectedProvider = (c: LlmConfig): Provider | undefined => c.provider ?? (c.model ? providerOf(c.model) : undefined);
+
 /** Resolves the settings from the flags, the repository's `llm:` and the user's `llm:`. */
 export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfig = {}): LlmSettings {
     const notes: string[] = [];
@@ -81,9 +88,14 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
     else if (flags.model) [provider, providerSource] = [providerOf(flags.model), 'flag'];
     else {
         for (const [src, c] of layers) {
-            const p = c.provider ?? (c.model ? providerOf(c.model) : undefined);
+            const p = selectedProvider(c);
             if (p) { [provider, providerSource] = [p, src]; break; }
         }
+    }
+
+    const roleFlags = Object.entries(flags.roleModels ?? {});
+    for (const [role, m] of roleFlags) {
+        if (providerOf(m) !== provider) throw new TnilError(`--role-model ${role}=${m} does not run on the ${provider} provider, which this run uses; all roles share one provider, so pass --ai-provider ${providerOf(m)} or a ${provider} model`, 2);
     }
 
     const models = {} as Record<Role, string>;
@@ -111,15 +123,19 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
         for (const [src, c] of layers) if (c[key] !== undefined) return [c[key] as T, src];
         return [fallback, 'default'];
     };
-    const [budgetUsd, budgetSource] = first(flags.budgetUsd, 'budgetUsd', PROVIDER_DEFAULTS[provider].budgetUsd);
+    const configBudget = layers.find(([, c], i) => c.budgetUsd !== undefined && (layers.slice(i).map(([, l]) => selectedProvider(l)).find(Boolean) ?? 'openrouter') === provider);
+    const [budgetUsd, budgetSource]: [number, Source] = flags.budgetUsd !== undefined ? [flags.budgetUsd, 'flag']
+        : configBudget ? [configBudget[1].budgetUsd!, configBudget[0]]
+            : [PROVIDER_DEFAULTS[provider].budgetUsd, 'default'];
     const [maxParallel, parallelSource] = first<number | null>(flags.maxParallelSubagents, 'maxParallelSubagents', null);
-    const [enabled, enabledSource] = first(flags.llm, 'enabled', true);
+    const asked = !!(flags.reference || flags.provider || flags.model || roleFlags.length);
+    const [enabled, enabledSource] = first<boolean>(flags.llm ?? (asked ? true : undefined), 'enabled', true);
     let [reference, referenceSource] = first(flags.reference, 'reference', false);
     if (reference && !enabled) {
         notes.push('the reference swarm is off because the LLM stages are off');
         reference = false;
     }
-    const explicit = enabled && (enabledSource !== 'default' || providerSource === 'flag' || !!flags.roleModels && Object.keys(flags.roleModels).length > 0 || (reference && referenceSource === 'flag'));
+    const explicit = enabled && enabledSource !== 'default';
     const userSelectsClaude = user.provider === 'claude-code' || (!!user.model && providerOf(user.model) === 'claude-code');
     const needsTrust = enabled && provider === 'claude-code' && providerSource === 'repo' && !userSelectsClaude;
     return {
@@ -129,10 +145,10 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
     };
 }
 
-/** The repository's `llm:` without claude-code: what is left when its choice of claude-code is not confirmed. */
+/** The repository's `llm:` without claude-code and the budget meant for it: what is left when that choice is not confirmed. */
 export function withoutClaude(repo: LlmConfig): LlmConfig {
     const models = Object.fromEntries(Object.entries(repo.models ?? {}).filter(([, m]) => m && providerOf(m) !== 'claude-code'));
-    const { provider, model, models: _m, ...rest } = repo;
+    const { provider, model, models: _m, budgetUsd: _b, ...rest } = repo;
     return {
         ...rest,
         ...(provider && provider !== 'claude-code' ? { provider } : {}),

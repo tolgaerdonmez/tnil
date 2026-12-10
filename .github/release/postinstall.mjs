@@ -2,7 +2,7 @@
 /**
  * postinstall of the released tnil package: installs the dependencies of the tools tnil runs, each from its own
  * lockfile, so an installed tnil resolves the same versions as a checkout after `npm ci`.
- * depgraph is required; the two agents are only needed for rule checks, --llm and --reference, so their failure
+ * depgraph is required; the two agents are only needed for rule checks, the LLM stages and --reference, so their failure
  * is a warning.
  */
 import { spawnSync } from 'node:child_process';
@@ -25,7 +25,7 @@ function install(app, required) {
         console.error(message);
         process.exit(1);
     }
-    console.error(`${message}; tnil check works without it, rerun npm ci there for rule checks and --llm`);
+    console.error(`${message}; tnil check works without it, rerun npm ci there for rule checks and the LLM stages`);
 }
 
 install('depgraph', true);

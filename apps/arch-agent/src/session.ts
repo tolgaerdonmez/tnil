@@ -76,12 +76,11 @@ export interface AgentSession {
 
 /**
  * extensions: the pi extensions that provide the session's tools (default: arch-agent's own); providers and tracing are
- * always loaded. maxTurns caps a Claude session's model round trips per prompt (pi sessions ignore it); compaction is
- * pi's (a Claude session compacts on its own).
+ * always loaded. compaction is pi's (a Claude session compacts on its own).
  */
-export async function newSession(opts: { runtime: any; model: any; thinking: string; systemPrompt: string; tools: string[]; compaction?: CompactionOptions; extensions?: any[]; maxTurns?: number }): Promise<AgentSession> {
+export async function newSession(opts: { runtime: any; model: any; thinking: string; systemPrompt: string; tools: string[]; compaction?: CompactionOptions; extensions?: any[] }): Promise<AgentSession> {
     if (opts.model?.provider === CLAUDE_PROVIDER) {
-        return newClaudeSession({ modelId: opts.model.id, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: opts.tools, extensions: opts.extensions ?? [archAgentExtension], maxTurns: opts.maxTurns });
+        return newClaudeSession({ modelId: opts.model.id, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: opts.tools, extensions: opts.extensions ?? [archAgentExtension] });
     }
     const settingsManager = SettingsManager.create(APP, AGENT_DIR, { projectTrusted: true });
     const c = opts.compaction;

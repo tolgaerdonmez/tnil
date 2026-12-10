@@ -66,7 +66,6 @@ const OPTIONS = {
     json: { type: 'boolean', default: false },
     lint: { type: 'boolean', default: false },
     'lint-findings': { type: 'string' },
-    llm: { type: 'boolean' },
     'no-llm': { type: 'boolean' },
     reference: { type: 'boolean' },
     'no-reference': { type: 'boolean' },
@@ -99,7 +98,6 @@ export function parseCheckArgs(argv: string[], cwd: string): CheckOptions {
     if (positionals.length > 1) throw new TnilError(`expected at most one directory, got ${positionals.length}: ${positionals.join(' ')}`, 2);
     if (v.preview && v['no-preview']) throw new TnilError('--preview and --no-preview cannot be used together', 2);
     if (v.lint && v['lint-findings'] !== undefined) throw new TnilError('--lint and --lint-findings cannot be used together', 2);
-    if (v.llm && v['no-llm']) throw new TnilError('--llm and --no-llm cannot be used together', 2);
     if (v.reference && v['no-reference']) throw new TnilError('--reference and --no-reference cannot be used together', 2);
     if (v.reference && v['no-llm']) throw new TnilError('--reference needs the LLM stages, which --no-llm turns off', 2);
     if (v.config !== undefined && v['no-config']) throw new TnilError('--config and --no-config cannot be used together', 2);
@@ -154,7 +152,6 @@ function modelFlag(flag: string, s: string): string {
 /** The LLM flags; only the ones given are set, so the .tnil and user config can fill in the rest. */
 function parseLlmFlags(v: Record<string, any>): LlmFlags {
     const f: LlmFlags = {};
-    if (v.llm) f.llm = true;
     if (v['no-llm']) f.llm = false;
     if (v.reference) f.reference = true;
     if (v['no-reference']) f.reference = false;

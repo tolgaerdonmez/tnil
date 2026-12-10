@@ -546,7 +546,7 @@ ${Object.entries(a.drift).map(([key, v]) => `#   ${key}: ${v}`).join('\n')}
 #   provider: openrouter
 #   model: openrouter-env/openai/gpt-6-luna
 #   models:
-#     synthesizer: claude-code/claude-opus-5-5
+#     synthesizer: openrouter-env/openai/gpt-6-sol
 #   budgetUsd: 1
 #   maxParallelSubagents: 4
 `;

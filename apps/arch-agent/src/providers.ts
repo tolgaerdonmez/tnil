@@ -25,6 +25,9 @@ const chat = (id: string, name: string, input: number, output: number, contextWi
     type: 'chat', id, name, reasoning: true, input: ['text', 'image'], cost: cost(input, output), contextWindow, maxTokens: 128000, ...extra,
 });
 
+/** Claude's $ per 1M tokens by model family, for the anthropic-env provider and the running cost of claude-code turns. */
+export const CLAUDE_PRICES = { haiku: cost(0.12, 0.59), sonnet: cost(2.0, 10.0), opus: cost(4.0, 20.0) };
+
 /** The OpenRouter models tnil prices itself: id -> input and output $ per 1M tokens (also the preflight's worst case). */
 export const OPENROUTER_MODELS: Record<string, { name: string; input: number; output: number; cacheRead: number }> = {
     'openai/gpt-6-luna': { name: 'GPT-6 Luna (OpenRouter)', input: 0.1, output: 0.5, cacheRead: 0.01 },
@@ -55,9 +58,9 @@ export default function extraProviders(pi: Pick<ExtensionAPI, 'registerProvider'
             apiKey: process.env.ANTHROPIC_AUTH_TOKEN ? '$ANTHROPIC_AUTH_TOKEN' : '$ANTHROPIC_API_KEY',
             api: 'anthropic-messages',
             models: [
-                chat('claude-haiku-5-5', 'Claude Haiku 5.5', 0.12, 0.59, 200000),
-                chat('claude-sonnet-5-5', 'Claude Sonnet 5.5', 2.0, 10.0, 200000),
-                chat('claude-opus-5-5', 'Claude Opus 5.5', 4.0, 20.0, 200000),
+                chat('claude-haiku-5-5', 'Claude Haiku 5.5', CLAUDE_PRICES.haiku.input, CLAUDE_PRICES.haiku.output, 200000),
+                chat('claude-sonnet-5-5', 'Claude Sonnet 5.5', CLAUDE_PRICES.sonnet.input, CLAUDE_PRICES.sonnet.output, 200000),
+                chat('claude-opus-5-5', 'Claude Opus 5.5', CLAUDE_PRICES.opus.input, CLAUDE_PRICES.opus.output, 200000),
             ],
         } as any);
     }

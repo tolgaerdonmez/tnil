@@ -79,7 +79,6 @@ Options of `check`:
 | `--budget-usd <n>` | `1` (`claude-code`: `10`) | Cost cap of each LLM stage (the review and the swarm each get it); for `claude-code` an API-equivalent estimate |
 | `--max-parallel-subagents <n>` | each stage's own | At most n LLM sessions of a stage at once (the review's default is 6 reviewers, the swarm's 15 mappers and 4 assigners) |
 | `--scope <part>` | `server` | Part of the modules file the LLM stages review |
-| `--llm` | | Kept for one release: asks for the LLM stages, which run by default, so a missing prerequisite becomes an error |
 | `--history-months <n>` | `12` | Git history window; `0` turns history off |
 | `--name <name>` | from the `origin` remote | Name used to find the repository's configuration files |
 | `--config <dir>` | `<checkout>/.tnil` when it exists | [`.tnil` configuration directory](../depgraph/README.md) for every tool; its files win over the ones chosen by `--name` (see below) |
@@ -114,7 +113,9 @@ llm:
   maxParallelSubagents: 4       # (--max-parallel-subagents)
 ```
 
-A model belongs to the provider its id names (`claude-code/...` is claude-code, anything else runs on pi); a configured model of another provider than the one in use is left out with a note.
+A model belongs to the provider its id names (`claude-code/...` is claude-code, anything else runs on pi); a configured model of another provider than the one in use is left out with a note, while a `--model` or `--role-model` flag of another provider is a usage error (exit 2).
+`--reference`, `--ai-provider`, `--model` and `--role-model` turn the LLM stages on even where a file says `enabled: false`.
+A file's `budgetUsd` counts only when the run uses the provider that file selects (a file that selects none takes the one below it: your config, then the default); otherwise, for example with `--ai-provider` or an unconfirmed claude-code, the provider's default budget applies unless a flag or another file sets one for it.
 The progress output names the provider, the models and the budget in use, and the JSON report's `options.aiProvider` says which provider ran (`null` when no LLM stage ran).
 
 | Provider | Models | Budget per stage | Needs |

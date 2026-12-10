@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { describeLlm, isTrusted, PROVIDER_DEFAULTS, resolveLlm, ROLES, trust, withoutClaude } from '../src/analysis/settings.ts';
+import { initConfigYaml, loadLlmFile } from '../../depgraph/src/config.ts';
+import { describeLlm, isTrusted, PROVIDER_DEFAULTS, resolveLlm, ROLES, trust, withoutClaude, type LlmConfig } from '../src/analysis/settings.ts';
+import { TnilError } from '../src/contract.ts';
 
 const tmp = mkdtempSync(path.join(tmpdir(), 'tnil-settings-'));
 after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -62,7 +64,6 @@ test('--no-llm and llm.enabled: false turn the stages off, and the swarm with th
     assert.equal(s.enabled, false);
     assert.equal(s.reference, false);
     assert.equal(resolveLlm({}, { enabled: true }).explicit, true);
-    assert.equal(resolveLlm({ llm: true }).explicit, true);
     assert.equal(resolveLlm({ reference: true }).explicit, true);
     assert.equal(resolveLlm({}, { reference: true }).explicit, false);
 });
@@ -80,11 +81,53 @@ test("only the repository's file selecting claude-code needs the user's confirma
 
 test("without the confirmation the repository's claude-code choices are dropped, its other keys kept", () => {
     const repo = { provider: 'claude-code' as const, model: S, models: { synthesizer: O, reducer: 'openrouter-env/openai/gpt-6-sol' }, budgetUsd: 2, reference: true };
-    assert.deepEqual(withoutClaude(repo), { budgetUsd: 2, reference: true, models: { reducer: 'openrouter-env/openai/gpt-6-sol' } });
+    assert.deepEqual(withoutClaude(repo), { reference: true, models: { reducer: 'openrouter-env/openai/gpt-6-sol' } });
     const s = resolveLlm({}, withoutClaude(repo));
     assert.equal(s.provider, 'openrouter');
     assert.equal(s.needsTrust, false);
     assert.equal(s.models.reducer, 'openrouter-env/openai/gpt-6-sol');
+    assert.equal(s.budgetUsd, 1, "the budget written for claude-code is not spent on OpenRouter");
+});
+
+test('--reference, --ai-provider, --model and --role-model turn the stages on despite enabled: false', () => {
+    for (const flags of [{ reference: true }, { provider: 'openrouter' as const }, { model: LUNA }, { roleModels: { reviewer: LUNA } }]) {
+        for (const [repo, user] of [[{ enabled: false }, {}], [{}, { enabled: false }]]) {
+            const s = resolveLlm(flags, repo, user);
+            assert.deepEqual([s.enabled, s.explicit], [true, true], JSON.stringify(flags));
+        }
+    }
+    for (const flags of [{ reference: false }, { budgetUsd: 2 }]) assert.equal(resolveLlm(flags, { enabled: false }).enabled, false);
+});
+
+test('a --role-model of another provider than the one in use is a usage error', () => {
+    const usage = (provider: string) => (e: unknown) => e instanceof TnilError && e.exitCode === 2 && e.message.includes(`does not run on the ${provider} provider`);
+    assert.throws(() => resolveLlm({ roleModels: { reviewer: LUNA } }, { provider: 'claude-code' }), usage('claude-code'));
+    assert.throws(() => resolveLlm({ roleModels: { synthesizer: O } }), usage('openrouter'));
+    assert.throws(() => resolveLlm({ roleModels: { synthesizer: O } }, {}, { provider: 'openrouter' }), usage('openrouter'));
+    assert.equal(resolveLlm({ roleModels: { synthesizer: O } }, { provider: 'claude-code' }).models.synthesizer, O);
+});
+
+test("a config's budget counts only for the provider that config selects", () => {
+    const claude = { provider: 'claude-code' as const, budgetUsd: 10 };
+    assert.equal(resolveLlm({}, claude).budgetUsd, 10);
+    assert.equal(resolveLlm({ provider: 'openrouter' }, claude).budgetUsd, 1);
+    assert.equal(resolveLlm({ model: LUNA }, {}, claude).budgetUsd, 1);
+    assert.equal(resolveLlm({ provider: 'claude-code' }, { provider: 'openrouter', budgetUsd: 3 }).budgetUsd, 10);
+    assert.equal(resolveLlm({ provider: 'openrouter' }, claude, { provider: 'openrouter', budgetUsd: 2 }).budgetUsd, 2, 'a budget set for it');
+    assert.equal(resolveLlm({}, { budgetUsd: 4 }, { provider: 'claude-code' }).budgetUsd, 4, 'a file that selects no provider takes the one below it');
+    assert.equal(resolveLlm({ provider: 'claude-code' }, { budgetUsd: 4 }).budgetUsd, 10);
+    assert.equal(resolveLlm({ provider: 'openrouter', budgetUsd: 7 }, claude).budgetUsd, 7, 'a flag always counts');
+});
+
+test("every key of the generated config template's llm: section takes effect", () => {
+    const lines = initConfigYaml().split('\n');
+    const from = lines.indexOf('# llm:');
+    const section = lines.slice(from).filter((l) => l.startsWith('# ')).map((l) => l.slice(2));
+    const file = path.join(tmp, 'template.yml');
+    writeFileSync(file, ['version: 1', ...section, ''].join('\n'));
+    const llm = loadLlmFile(file) as LlmConfig;
+    assert.equal(llm.provider, 'openrouter');
+    assert.deepEqual(resolveLlm({}, llm).notes, []);
 });
 
 test('the confirmation is remembered per repository root', () => {

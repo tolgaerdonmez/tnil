@@ -158,14 +158,14 @@ describe('options', () => {
         const lintFile = path.join(tmp, 'findings.json');
         writeFileSync(lintFile, '{}');
         const r = await run(['.', '-n', 'all', '--min-score', '0', '--lint-findings', 'findings.json', '--out', 'work', '--name', 'Demo',
-            '--history-months', '0', '--budget-usd', '0.5', '--model', 'anthropic/claude', '--scope', 'client', '--llm', '-v']);
+            '--history-months', '0', '--budget-usd', '0.5', '--model', 'anthropic/claude', '--scope', 'client', '-v']);
         assert.equal(r.code, 0);
         assert.deepEqual(r.selectArgs, { top: 'all', minScore: 0, scope: '' });
         assert.equal(r.analysis!.lintFindings, lintFile);
         assert.equal(r.analysis!.workDir, path.join(tmp, 'work'));
         assert.equal(r.analysis!.name, 'Demo');
         assert.equal(r.analysis!.historyMonths, 0);
-        assert.deepEqual(r.analysis!.llm, { llm: true, model: 'anthropic/claude', budgetUsd: 0.5 });
+        assert.deepEqual(r.analysis!.llm, { model: 'anthropic/claude', budgetUsd: 0.5 });
         assert.equal(r.analysis!.scope, 'client');
         assert.equal(r.analysis!.verbose, true);
         assert.deepEqual(r.reportOptions, { top: 'all', minScore: 0, lint: true, llm: false, reference: false, aiProvider: null, historyMonths: 0 });
@@ -231,7 +231,7 @@ describe('options', () => {
         ['--preview with --no-preview', ['--preview', '--no-preview']],
         ['--lint with --lint-findings', ['--lint', '--lint-findings', 'x.json']],
         ['--reference with --no-llm', ['--reference', '--no-llm']],
-        ['--llm with --no-llm', ['--llm', '--no-llm']],
+        ['the removed --llm', ['--llm']],
         ['--reference with --no-reference', ['--reference', '--no-reference']],
         ['unknown --ai-provider', ['--ai-provider', 'hackatum']],
         ['--model of another provider than --ai-provider', ['--ai-provider', 'claude-code', '--model', 'openrouter-env/openai/gpt-6-luna']],

@@ -142,14 +142,12 @@ async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Recor
     if (status !== 'finished') { process.exitCode = 1; throw new Error(name + ' ' + status); }
 }
 
-/** Claude sessions only: most model round trips per prompt, by role (light roles 15, aggregators 30, readers 40). */
-const MAX_TURNS: Record<string, number> = { orchestrator: 15, assigner: 15, reducer: 30, synthesizer: 30, comparer: 30, mapper: 40, finder: 40 };
 /** --max-parallel-subagents: a cap on the sessions of one pool running at once (mappers, assigners). */
 const maxParallel = args['max-parallel-subagents'] === undefined ? Infinity : Math.floor(num('max-parallel-subagents', 1));
 
 async function session(run: RefRun, role: Role, label: string, modelId: string, thinking: string, system: string, parent: any, st: Partial<ReturnType<typeof newSessionState>> = {}) {
     const { runtime, model } = await modelRuntime(modelId);
-    const s = await newSession({ runtime, model, thinking, systemPrompt: system, tools: ROLE_TOOLS[role], extensions: [arcRefExtension], maxTurns: MAX_TURNS[role] });
+    const s = await newSession({ runtime, model, thinking, systemPrompt: system, tools: ROLE_TOOLS[role], extensions: [arcRefExtension] });
     run.ref.sessions.set(s.sessionId, newSessionState(role, st));
     run.sessions.set(s.sessionId, { agent: label });
     run.parentSpans.set(s.sessionId, parent);

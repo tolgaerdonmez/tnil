@@ -183,7 +183,8 @@ test('a session: isolated options, tools through the bridge, hooks, cost from th
     assert.equal(o.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
     assert.equal(o.env.CLAUDE_AGENT_SDK_CLIENT_APP, 'tnil');
     assert.equal(o.env.CLAUDE_CODE_RETRY_WATCHDOG, undefined);
-    assert.ok(o.maxBudgetUsd > 4.99 && o.maxBudgetUsd <= 5);
+    assert.equal(o.maxBudgetUsd, undefined, 'the run accounts the stage budget itself, across all sessions');
+    assert.equal(o.maxTurns, undefined);
     assert.deepEqual(seen.prompts, ['first', 'second']);
 
     assert.deepEqual(calls.map((c) => [c.tool, c.args, c.session]), [['echo', { text: 'hi' }, s.sessionId]], 'the hook kept shout from running');
@@ -210,6 +211,47 @@ test('the stage budget stops the run like a pi session', async () => {
     assert.match(run.budgetExceeded ?? '', /reached the cap of \$0.001/);
     await s.prompt('again');
     s.dispose();
+});
+
+/** An assistant message as the SDK streams it: one per content block, each with the request's usage. */
+const request = (id: string, usage: Record<string, number>) => ({ type: 'assistant', message: { id, model: 'claude-haiku-5-5', content: [], usage } });
+
+test('each request counts when its assistant message arrives; the result adds only what was not counted', async () => {
+    const run = newRun();
+    let midTurn: number[] = [];
+    setClaudeSdk(fakeSdk([async (_t, x) => {
+        x.emit(request('r1', { input_tokens: 1000, output_tokens: 10 }));
+        x.emit(request('r1', { input_tokens: 1000, output_tokens: 10 }));
+        x.emit(request('r2', { input_tokens: 2000, output_tokens: 20 }));
+        await x.wait(20);
+        midTurn = run.llmCalls.map((c) => c.input);
+        x.spend('claude-haiku-5-5', { in: 3000, out: 500, cost: 0.01 });
+    }]));
+    const s = await newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: [], extensions: [testExtension] });
+    await s.prompt('go');
+    s.dispose();
+    assert.deepEqual(midTurn, [1000, 2000]);
+    const sum = (k: 'input' | 'output' | 'cost') => run.llmCalls.reduce((t, c) => t + c[k], 0);
+    assert.deepEqual([sum('input'), sum('output'), +sum('cost').toFixed(6)], [3000, 500, 0.01]);
+});
+
+test('the stage budget reached mid-turn interrupts every running session, and none starts another turn', async () => {
+    const run = newRun(0.001);
+    let stopped = 0;
+    const untilInterrupted: Turn = async (_t, x) => { for (let i = 0; i < 200 && !x.interrupted(); i++) await x.wait(5); if (x.interrupted()) stopped++; };
+    const seenA = { prompts: [] as string[] }, seenB = { prompts: [] as string[] };
+    const open = () => newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: [], extensions: [testExtension] });
+    setClaudeSdk(fakeSdk([untilInterrupted], seenB));
+    const b = await open();
+    setClaudeSdk(fakeSdk([async (t, x) => { x.emit(request('r1', { input_tokens: 10000 })); await untilInterrupted(t, x); }], seenA));
+    const a = await open();
+    await Promise.all([b.prompt('b1'), a.prompt('a1')]);
+    assert.equal(stopped, 2);
+    assert.match(run.budgetExceeded ?? '', /reached the cap of \$0.001/);
+    await a.prompt('a2');
+    await b.prompt('b2');
+    a.dispose(); b.dispose();
+    assert.deepEqual([seenA.prompts, seenB.prompts], [['a1'], ['b1']]);
 });
 
 test('rate-limit events: extra usage next, the plan limit reached, or nothing', () => {

@@ -7,9 +7,11 @@
  * credential. It is isolated from the user's Claude Code setup: no built-in tools (tools: []), only tnil's own tools as
  * an in-process MCP server, no settings files, no CLAUDE.md, no auto memory, no saved transcript, tnil's own system prompt.
  *
- * Cost: the SDK's result carries running token and cost totals per model (modelUsage, cumulative across the turns of a
- * streaming-input session); each turn's increase becomes one LLM call in the run, priced at the SDK's API-equivalent
- * estimate (costBasis "api-equivalent estimate"), which the stage budget then caps. On a plan that is a weight, not a bill.
+ * Cost: every model request counts as soon as its assistant message arrives, priced from its tokens (CLAUDE_PRICES).
+ * The SDK's result then carries running token and cost totals per model (modelUsage, cumulative across the turns of a
+ * streaming-input session), and what they hold beyond the requests already counted is added. All of it is an
+ * API-equivalent estimate (costBasis "api-equivalent estimate"): on a plan a weight, not a bill. Once the stage budget
+ * is reached, every Claude session of the process is interrupted and none starts another turn.
  *
  * Plan limits: a rate-limit event that announces paid extra usage trips the usage gate (usage-gate.ts), which pauses
  * every Claude session and asks; a plan limit reached with no extra usage stops the run. Model ids must be full
@@ -17,7 +19,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { APP } from '../app.ts';
-import { getRun, totals } from '../run-state.ts';
+import { getRun } from '../run-state.ts';
+import { CLAUDE_PRICES } from '../providers.ts';
 import { createRecorder } from '../recorder.ts';
 import { blockedByHooks, collectTools, zodShape } from './tool-bridge.ts';
 import { DECLINED, readRateLimit, usageGate, type Interruptible } from './usage-gate.ts';
@@ -57,9 +60,6 @@ async function loadSdk(): Promise<Sdk> {
 }
 
 const EFFORT: Record<string, 'low' | 'medium' | 'high' | 'xhigh' | 'max'> = { off: 'low', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
-
-/** Default turn caps per session: a turn is one model round trip with its tool calls. */
-export const MAX_TURNS = 40;
 
 /** Feeds user messages into a streaming-input query. */
 class Inbox implements AsyncIterable<any> {
@@ -103,7 +103,6 @@ export interface ClaudeSessionOptions {
     tools: string[];
     /** The pi extension factories that define the tools. */
     extensions: ((pi: any) => void)[];
-    maxTurns?: number;
 }
 
 export interface Usage { inputTokens?: number; outputTokens?: number; thinkingTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number; costUSD?: number }
@@ -118,6 +117,15 @@ export function usageDelta(prev: Record<string, Usage>, cur: Record<string, Usag
         if (row.input || row.output || row.cacheRead || row.cacheWrite || row.cost) out.push(row);
     }
     return out;
+}
+
+/** One request's usage as an assistant message reports it, priced by the model's family (an unknown one as Opus). */
+function requestUsage(model: string, u: any): Usage {
+    const price = CLAUDE_PRICES[(/haiku|sonnet|opus/.exec(model)?.[0] ?? 'opus') as keyof typeof CLAUDE_PRICES];
+    const inputTokens = u.input_tokens ?? 0, outputTokens = u.output_tokens ?? 0;
+    const cacheReadInputTokens = u.cache_read_input_tokens ?? 0, cacheCreationInputTokens = u.cache_creation_input_tokens ?? 0;
+    const costUSD = (inputTokens * price.input + outputTokens * price.output + cacheReadInputTokens * price.cacheRead + cacheCreationInputTokens * price.cacheWrite) / 1e6;
+    return { inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, costUSD };
 }
 
 export async function newClaudeSession(opts: ClaudeSessionOptions) {
@@ -158,7 +166,6 @@ export async function newClaudeSession(opts: ClaudeSessionOptions) {
         });
     });
 
-    const run0 = getRun();
     const inbox = new Inbox();
     // Claude Code's own environment, with the isolation flags; never its retry watchdog, which would wait out a plan limit.
     const env: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_AGENT_SDK_CLIENT_APP: 'tnil' };
@@ -176,8 +183,6 @@ export async function newClaudeSession(opts: ClaudeSessionOptions) {
             strictMcpConfig: true,
             persistSession: false,
             effort: EFFORT[opts.thinking] ?? 'medium',
-            maxTurns: opts.maxTurns ?? MAX_TURNS,
-            maxBudgetUsd: Math.max(0.01, run0.budget.usd - totals(run0).cost),
             abortController: abort,
             cwd: APP,
             env,
@@ -194,8 +199,10 @@ export async function newClaudeSession(opts: ClaudeSessionOptions) {
     let pending = null as Pending | null;
     const failPending = (e: Error) => { const p = pending; pending = null; p?.reject(e); };
     let totalsSoFar: Record<string, Usage> = {};
+    const requests = new Map<string, Usage>();
     let replyText = '';
     let turnTools: string[] = [];
+    let turnCalls = 0;
 
     const stopForPlanLimit = (info: any) => {
         const run = getRun();
@@ -204,20 +211,44 @@ export async function newClaudeSession(opts: ClaudeSessionOptions) {
         gate.interruptAll();
     };
 
+    const record = (r: ReturnType<typeof usageDelta>[number], stopReason: string, errorMessage?: string) => {
+        if (turnCalls++) rec.llmStart(sessionId, { provider: CLAUDE_PROVIDER, modelId, thinking: opts.thinking, messages: [] });
+        const content = [{ type: 'text', text: replyText }, ...turnTools.map((n) => ({ type: 'toolCall', name: n, arguments: {} }))];
+        const exceeded = rec.llmEnd(sessionId, {
+            provider: CLAUDE_PROVIDER, model: r.model, stopReason, errorMessage, content,
+            usage: { input: r.input, output: r.output, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, reasoning: r.reasoning, totalTokens: r.input + r.output + r.cacheRead + r.cacheWrite, cost: { total: r.cost } },
+        }, { costBasis: COST_BASIS });
+        if (exceeded) gate.interruptAll();
+    };
+
+    // One request arrives as one assistant message per content block, each with the request's usage so far.
+    const onAssistant = (message: any) => {
+        for (const c of message?.content ?? []) {
+            if (c.type === 'text' && c.text) replyText = c.text;
+            if (c.type === 'tool_use') turnTools.push(String(c.name).replace(/^mcp__tnil__/, ''));
+        }
+        if (!message?.usage) return;
+        const model: string = message.model ?? modelId;
+        const usage = requestUsage(model, message.usage);
+        const [row] = usageDelta({ [model]: requests.get(message.id) ?? {} }, { [model]: usage });
+        if (!row) return;
+        requests.set(message.id, usage);
+        const t = (totalsSoFar[model] ??= {});
+        t.inputTokens = (t.inputTokens ?? 0) + row.input;
+        t.outputTokens = (t.outputTokens ?? 0) + row.output;
+        t.cacheReadInputTokens = (t.cacheReadInputTokens ?? 0) + row.cacheRead;
+        t.cacheCreationInputTokens = (t.cacheCreationInputTokens ?? 0) + row.cacheWrite;
+        t.costUSD = (t.costUSD ?? 0) + row.cost;
+        record(row, 'toolUse');
+    };
+
     const onResult = (m: any) => {
-        const run = getRun();
         const rows = usageDelta(totalsSoFar, m.modelUsage ?? {});
         totalsSoFar = structuredClone(m.modelUsage ?? {});
         const stopReason = m.subtype === 'success' ? (m.is_error ? 'error' : 'stop') : m.subtype;
-        const content = [{ type: 'text', text: replyText }, ...turnTools.map((n) => ({ type: 'toolCall', name: n, arguments: {} }))];
-        for (const r of rows.length ? rows : [{ model: modelId, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }]) {
-            rec.llmEnd(sessionId, {
-                provider: CLAUDE_PROVIDER, model: r.model, stopReason, errorMessage: m.is_error ? String(m.result ?? m.errors?.join('; ') ?? '') : undefined, content,
-                usage: { input: r.input, output: r.output, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, reasoning: r.reasoning, totalTokens: r.input + r.output + r.cacheRead + r.cacheWrite, cost: { total: r.cost } },
-            }, { costBasis: COST_BASIS });
-        }
-        if (m.subtype === 'error_max_budget_usd') run.budgetExceeded ??= `the session reached what was left of the budget of $${run.budget.usd}`;
-        if (m.subtype === 'error_max_turns') console.log(`  [${rec.label(sessionId)}] stopped after ${m.num_turns} turns (maxTurns)`);
+        const errorMessage = m.is_error ? String(m.result ?? m.errors?.join('; ') ?? '') : undefined;
+        if (!rows.length && !turnCalls) rows.push({ model: modelId, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
+        for (const r of rows) record(r, stopReason, errorMessage);
         const p = pending;
         pending = null;
         p?.resolve(m);
@@ -226,13 +257,8 @@ export async function newClaudeSession(opts: ClaudeSessionOptions) {
     const loop = (async () => {
         try {
             for await (const m of q as AsyncIterable<any>) {
-                if (m.type === 'assistant') {
-                    // Token counts come from the result's running totals, so assistant messages only give the reply and tool names.
-                    for (const c of m.message?.content ?? []) {
-                        if (c.type === 'text' && c.text) replyText = c.text;
-                        if (c.type === 'tool_use') turnTools.push(String(c.name).replace(/^mcp__tnil__/, ''));
-                    }
-                } else if (m.type === 'rate_limit_event') {
+                if (m.type === 'assistant') onAssistant(m.message);
+                else if (m.type === 'rate_limit_event') {
                     const what = readRateLimit(m.rate_limit_info);
                     if (what === 'extra-usage') void gate.trip();
                     else if (what === 'plan-limit') stopForPlanLimit(m.rate_limit_info);
@@ -248,6 +274,7 @@ export async function newClaudeSession(opts: ClaudeSessionOptions) {
         pending = { resolve, reject };
         replyText = '';
         turnTools = [];
+        turnCalls = 0;
         interrupted = false;
         inbox.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null });
     });
@@ -283,7 +310,7 @@ export async function newClaudeSession(opts: ClaudeSessionOptions) {
                     }
                     return;
                 }
-                // Interrupted by the usage gate (or the plan limit): wait for the answer, then pick up where it stopped.
+                // Interrupted by the usage gate, the plan limit or the budget: wait for the answer, then pick up where it stopped.
                 if (!(await gate.wait())) { stopDeclined(); return; }
                 if (getRun().budgetExceeded) return;
                 message = 'You were paused for a moment. Continue your task where you stopped.';

@@ -1,7 +1,7 @@
 /**
  * runAnalysis: resolves the checkout and runs the team's one-command analysis, apps/pipeline/analyze.py, as a child
  * process: it profiles the languages, picks the configuration files, runs the lint aggregator (--lint), depgraph,
- * arch-agent (its rule checks when the repository has a rule registry, its reviewers with --llm) and the
+ * arch-agent (its rule checks when the repository has a rule registry, its reviewers unless --no-llm) and the
  * arch-reference-agent swarm (--reference). tnil then reads the pipeline's manifest.json and depgraph's Fix-first list.
  *
  * Keeping one pipeline means a stage, a language or a configuration file is added in one place; tnil maps its flags
