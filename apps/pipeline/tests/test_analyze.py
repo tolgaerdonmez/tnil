@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -223,6 +224,25 @@ class LlmArgumentsTest(unittest.TestCase):
             run.write_text(json.dumps({"phases": {"map": {"status": "finished"},
                                                   "reduce": {"status": "stopped: paid extra usage was declined, so the Claude sessions stopped"}}}))
             self.assertEqual(analyze.reference_stop(run), "reduce stopped: paid extra usage was declined, so the Claude sessions stopped")
+
+    def test_warnings_and_stop_reasons_of_an_llm_stage_show_without_verbose(self):
+        notices = [
+            "warning: the budget of $1 is above what is left on the OpenRouter key ($0.10)",
+            "openrouter: 1 sessions at a time instead of 6",
+            "claude: paid extra usage is next; pausing every Claude session to ask",
+            "stopped: the Claude plan's five_hour limit is reached: 0 findings (0 rejected writes)",
+            "map stopped: cost $1.01 reached the cap of $1: 3 calls",
+        ]
+        output = ["run pipeline: analyze shop", "  unit alpha: done"] + notices + ["finished: 0 findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            logfile = Path(tmp) / "stage.log"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = analyze.run([sys.executable, "-c", "print(%r)" % "\n".join(output)], Path(tmp), logfile,
+                                   echo="arch-agent", only=analyze.NOTICE)
+            self.assertEqual(code, 0)
+            self.assertEqual(stderr.getvalue().splitlines(), ["[arch-agent] " + line for line in notices])
+            self.assertEqual(logfile.read_text(encoding="utf-8").splitlines(), output)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -51,6 +52,9 @@ UNREAD_EXTENSIONS = {
 UNSAFE_CATEGORIES = frozenset({"tooling"})
 # Marks an output directory as this tool's, so that a run never deletes folders somebody else made.
 MARKER = ".pipeline-output"
+# Lines of an LLM stage that the user sees without --verbose: warnings, what the provider does to the run (OpenRouter's
+# limits, the Claude login and its extra usage) and why a run stopped ("stopped: ..." or "<phase> stopped: ...").
+NOTICE = re.compile(r"(warning|openrouter|claude): |([\w-]+ )?stopped: ")
 # Program a backend needs on PATH when the repository has files of its language.
 REQUIRED_PROGRAMS = {"eslint": ("npm",), "pmd": ("java",), "checkstyle": ("java",), "ruff": ("uvx",), "dart": ("dart",)}
 
@@ -256,18 +260,20 @@ def render_coverage(slug: str, commit: str, rows: List[dict], missing: List[str]
     return "\n".join(out) + "\n"
 
 
-def run(command: List[str], cwd: Path, logfile: Path, env: Optional[dict] = None, echo: Optional[str] = None) -> int:
+def run(command: List[str], cwd: Path, logfile: Path, env: Optional[dict] = None, echo: Optional[str] = None,
+        only: Optional["re.Pattern"] = None) -> int:
     """Runs ``command`` with its output in ``logfile`` (appended); with ``echo``, every line also goes to stderr as
-    ``[echo] line``."""
+    ``[echo] line``, or only the lines that start with ``only``."""
     with open(str(logfile), "a", encoding="utf-8") as handle:
         if echo is None:
             return subprocess.run(command, cwd=str(cwd), stdout=handle, stderr=subprocess.STDOUT, env=env).returncode
-        child = subprocess.Popen(command, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
-                                 universal_newlines=True, encoding="utf-8", errors="replace")
-        for line in child.stdout:
-            handle.write(line)
-            log("[%s] %s" % (echo, line.rstrip("\n")))
-        return child.wait()
+        with subprocess.Popen(command, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                              universal_newlines=True, encoding="utf-8", errors="replace") as child:
+            for line in child.stdout:
+                handle.write(line)
+                if only is None or only.match(line):
+                    log("[%s] %s" % (echo, line.rstrip("\n")))
+        return child.returncode
 
 
 def tail(path: Path, lines: int = 15) -> str:
@@ -535,7 +541,8 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
         agent_findings = out / "agent" / "findings.json"
         with trace.stage("arch-agent", "arch-agent", {"review": bool(args.review), "scope": args.scope,
                                                      "budget_usd": args.budget_usd if args.review else None}) as span:
-            code = run(command_agent, AGENT, agent_log, trace.child_env(span), echo("arch-agent"))
+            code = run(command_agent, AGENT, agent_log, trace.child_env(span),
+                       "arch-agent" if args.verbose or args.review else None, None if args.verbose else NOTICE)
             span.result = {"exit_code": code}
         status = agent_status(code, agent_findings, args.review)
         if not status:
@@ -556,7 +563,8 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
         if args.trace and phoenix:
             command_reference += ["--phoenix", phoenix]
         with trace.stage("arch-reference", "arch-reference", {"scope": args.scope, "budget_usd": args.budget_usd}) as span:
-            code = run(command_reference, REFERENCE, reference_log, trace.child_env(span), echo("arch-reference"))
+            code = run(command_reference, REFERENCE, reference_log, trace.child_env(span), "arch-reference",
+                       None if args.verbose else NOTICE)
             span.result = {"exit_code": code}
         stopped = reference_stop(out / "reference" / "run.json") if code else None
         if stopped:
@@ -657,7 +665,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--phoenix", default="http://localhost:6006", help="--trace: Phoenix collector (default http://localhost:6006)")
     parser.add_argument("--no-phoenix", action="store_true", help="--trace: no Phoenix export")
     parser.add_argument("--project", default="hackatum26-pipeline", help="--trace: Phoenix project (default hackatum26-pipeline)")
-    parser.add_argument("--verbose", action="store_true", help="also print every stage's output to stderr, as [stage] line")
+    parser.add_argument("--verbose", action="store_true", help="also print every stage's output to stderr, as [stage] line "
+                        "(without it only the warnings and stop reasons of the LLM stages)")
     args = parser.parse_args(argv)
     if args.reference and not args.review:
         parser.error("--reference needs --review")
