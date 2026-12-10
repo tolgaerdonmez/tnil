@@ -16,8 +16,9 @@ import { checkGolden, evaluate, loadGoldens } from './goldens.ts';
 import { checkRule, defaultRegistryPath, loadRegistry, REPO_ROOT, toYaml } from './registry.ts';
 import { costSummary, fixFirst, fixFirstKey, ownerModules, ruleFindings, writeReport } from './report.ts';
 import { isReview, rank } from './rank.ts';
-import { planUnits, prompt, runReview } from './review.ts';
-import { setRun, type RunState } from './run-state.ts';
+import { planUnits, prompt, restoreReview, runReview, type RestoredUnit } from './review.ts';
+import { setRun, totals, type RunState } from './run-state.ts';
+import { checkMeta, Journal } from './journal.ts';
 import { APP, DEFAULT_MODEL, modelRuntime, newSession } from './session.ts';
 import { openRouterConcurrency } from './openrouter.ts';
 import { RULES_TOOLS } from './extension.ts';
@@ -34,7 +35,7 @@ const { values: args } = parseArgs({
         graph: { type: 'string' }, repo: { type: 'string' }, ignore: { type: 'string' }, registry: { type: 'string' },
         lint: { type: 'string' }, scope: { type: 'string' }, modules: { type: 'string' },
         config: { type: 'string' }, 'no-config': { type: 'boolean', default: false },
-        out: { type: 'string' }, 'run-id': { type: 'string' },
+        out: { type: 'string' }, 'run-id': { type: 'string' }, resume: { type: 'boolean', default: false },
         'budget-usd': { type: 'string' }, 'budget-tokens': { type: 'string', default: '40000000' },
         model: { type: 'string', default: DEFAULT_MODEL }, thinking: { type: 'string' },
         coverage: { type: 'string', default: '0.4' }, concurrency: { type: 'string', default: '6' }, 'max-parallel-subagents': { type: 'string' }, 'unit-lines': { type: 'string', default: '12000' },
@@ -89,6 +90,9 @@ eval      score analyze runs against analysis/goldens/<repo>/ (recall, serious-i
   --budget-tokens N    stop when the run used N tokens (default 40000000)
   --out DIR            output directory (default out/<repo>/<run id>)
   --run-id ID          run id (default <command>-<timestamp>)
+  --resume             analyze: continue the interrupted run in --out from its journal (journal.jsonl): units the
+                       reviewers finished keep their findings and verdicts, the LLM spend so far counts against
+                       --budget-usd, and only the other units are reviewed
   --run DIR            eval: a run directory (repeat for several runs)
   --goldens DIR        eval: golden directory (default analysis/goldens/<repo>)
   --phoenix URL        Phoenix collector (default http://localhost:6006)`;
@@ -121,6 +125,8 @@ const dossierOpts = { files: Math.floor(num('candidates', 0)), pairs: Math.floor
 
 if (command === 'eval') { runEval(); process.exit(0); }
 if (!args.graph) { console.log(USAGE); process.exit(2); }
+if (args.resume && command !== 'analyze') { console.error('--resume continues an interrupted analyze run'); process.exit(2); }
+if (args.resume && !args.out) { console.error('--resume needs --out <the interrupted run\'s directory>'); process.exit(2); }
 
 const analysis = new Analysis({ graphDir: args.graph, repoDir: args.repo, ignoreFile: tnil.ignoreFile, modulesFile: tnil.modulesFile });
 const runId = args['run-id'] ?? `${command}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
@@ -139,6 +145,16 @@ const run: RunState = {
 const compaction = { compactAt: Number(args['compact-at']), keepRecent: Number(args['keep-recent']) };
 if (compaction.compactAt > 0 && !process.env.TYPESAFE_API_KEY) console.log("warning: --compact-at without TYPESAFE_API_KEY: compactions use pi's built-in summary on the session model");
 setRun(run);
+// The run journal (journal.ts): a fresh run starts it over, --resume continues it. A resume must be of the same commit,
+// model, reviewer interface and scope; anything else would mix two different reviews.
+const journal = new Journal(outDir);
+if (!args.resume) journal.reset();
+run.journal = journal;
+run.journalScope = command === 'rules' ? 'rules' : 'review';
+if (command === 'analyze' && !args['no-review']) {
+    const differs = checkMeta(journal, 'review', { commit: analysis.commit, model: args.model, interface: run.interface, scope: scopeText });
+    if (differs.length) { console.error(`--resume: the interrupted run in ${outDir} differs: ${differs.join('; ')}; run without --resume to start over`); process.exit(2); }
+}
 
 const tracing = initTracing({ endpoint: args.phoenix });
 const rootSpan = trace.getTracer('arch-agent').startSpan(`arch-agent ${command} ${analysis.repoName} (${scopeText})`, {
@@ -256,7 +272,13 @@ async function analyze() {
     const registryText = run.registry.rules.map((r) => `- ${r.id} [${r.kind}, ${r.origin}]: ${r.statement}${r.review ? ` Review: ${r.review}` : ''}${r.except_from?.length ? ` Exempt: ${r.except_from.join(', ')}` : ''}`).join('\n');
     const system = prompt(run.interface === 'dossier' ? 'reviewer-dossier.md' : 'reviewer.md').replaceAll('{{repo}}', analysis.repoName).replaceAll('{{registry}}', `Styles: ${run.registry.styles.map((s) => `${s.name} (${s.part})`).join('; ')}\n\n${registryText}`);
     const concurrency = await openRouterConcurrency([args.model!], opts.concurrency, { budgetUsd: opts.budgetUsd });
-    extra.review = await runReview(run, units, { runtime, model, thinking: args.thinking ?? 'medium', concurrency, systemPrompt: system, compaction });
+    let done = new Map<string, RestoredUnit>();
+    if (args.resume) {
+        done = restoreReview(run, units);
+        console.log(`resume: ${done.size} of ${units.length} units finished before the interruption; $${totals(run).cost.toFixed(4)} of the $${run.budget.usd} budget spent before${run.budgetExceeded ? ` (stopped: ${run.budgetExceeded})` : ''}`);
+        extra.resumed = { units: done.size, spentBefore: +totals(run).cost.toFixed(6) };
+    }
+    extra.review = await runReview(run, units, { runtime, model, thinking: args.thinking ?? 'medium', concurrency, systemPrompt: system, compaction, done });
     for (const k of [...run.units.keys()]) if (k.startsWith('planned:') && [...run.units.values()].filter((u) => u.id === run.units.get(k)!.id).length > 1) run.units.delete(k);
 }
 

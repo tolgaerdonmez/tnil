@@ -10,6 +10,7 @@ import path from 'node:path';
 import type { Analysis, FileRec } from './analysis.ts';
 import type { Coverage } from './coverage.ts';
 import type { Dossier } from './dossier.ts';
+import type { Journal } from './journal.ts';
 import type { Registry, RuleResult } from './registry.ts';
 import type { LintFinding } from './tools.ts';
 
@@ -88,6 +89,10 @@ export interface RunState {
     /** Open OpenTelemetry spans for `subagent` tool calls (most recent last), used to parent child sessions. */
     openSubagentSpans: { toolCallId: string; span: any; agentName?: string; task?: string }[];
     rootSpan?: any;
+    /** The run journal (journal.ts): every LLM call, read, refused write and finished unit as it happens, for --resume. */
+    journal?: Journal;
+    /** The scope of this run's journal records: review, rules, or a phase of the reference swarm. */
+    journalScope?: string;
 }
 
 const KEY = Symbol.for('hackatum26.arch-agent.run');
@@ -100,6 +105,34 @@ export function getRun(): RunState {
     const s = (globalThis as any)[KEY] as RunState | undefined;
     if (!s) throw new Error('arch-agent run state is not initialised; start the agent through src/cli.ts');
     return s;
+}
+
+const scopeOf = (run: RunState) => run.journalScope ?? run.mode;
+
+/** Adds one finished LLM call to the run and to its journal, so its cost counts again after a resume. */
+export function addLlmCall(run: RunState, call: LlmCall): void {
+    run.llmCalls.push(call);
+    run.journal?.append({ t: 'llm', scope: scopeOf(run), call });
+}
+
+/** Records a refused write (rejected.json), in the journal too. */
+export function addRejected(run: RunState, entry: { at: string; errors: string[]; input: unknown }): void {
+    run.rejected.push(entry);
+    run.journal?.append({ t: 'rejected', scope: scopeOf(run), entry });
+}
+
+/** Records a read_file range for the review coverage, in the journal too. */
+export function recordRead(run: RunState, p: string, start: number, end: number): void {
+    if (!run.coverage) return;
+    run.coverage.record(p, start, end);
+    run.journal?.append({ t: 'read', scope: scopeOf(run), path: p, start, end });
+}
+
+/** The next free evidence id (E<n>); ids restored by a resume may leave gaps, which are never reused. */
+export function nextEvidenceId(run: RunState): string {
+    let n = run.evidence.size + 1;
+    while (run.evidence.has(`E${n}`)) n++;
+    return `E${n}`;
 }
 
 export function totals(run: RunState) {

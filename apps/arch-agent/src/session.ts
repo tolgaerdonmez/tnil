@@ -22,7 +22,7 @@ import { APP } from './app.ts';
 // results to drop or truncate; everything kept stays verbatim. Needs TYPESAFE_API_KEY; when Jev declines or fails, pi's
 // built-in summary runs on the session's own model. Settings: .pi/fast-jev-compaction.json.
 import fastJevCompaction from 'fast-jev-compaction-pi';
-import { getRun } from './run-state.ts';
+import { addLlmCall, getRun } from './run-state.ts';
 
 export { APP };
 const AGENT_DIR = path.join(APP, '.pi-agent');
@@ -127,7 +127,7 @@ function recordCompaction(sessionId: string, e: any) {
     run.compactions.push(entry);
     if (u.input || u.output) {
         const cost = jev ? ((u.input ?? 0) * JEV_INPUT_PER_M) / 1e6 : (u.cost?.total ?? 0);
-        run.llmCalls.push({ sessionId, agent: `${agent} (compaction)`, model: jev ? 'typesafe/jev-latest' : 'compaction-summary', input: u.input ?? 0, output: u.output ?? 0,
+        addLlmCall(run, { sessionId, agent: `${agent} (compaction)`, model: jev ? 'typesafe/jev-latest' : 'compaction-summary', input: u.input ?? 0, output: u.output ?? 0,
             cacheRead: u.cacheRead ?? 0, cacheWrite: u.cacheWrite ?? 0, reasoning: 0, totalTokens: u.totalTokens ?? (u.input ?? 0) + (u.output ?? 0), cost, ms: 0, at: entry.at });
     }
     console.log(`  [${agent}] compaction (${entry.engine}): ${entry.tokensBefore} -> ~${entry.estimatedTokensAfter} tokens${jev ? `, ${jev.stats?.kept ?? 0} kept, ${jev.stats?.resultsDropped ?? 0} results truncated, ${jev.stats?.callsDropped ?? 0} calls dropped` : ''}`);

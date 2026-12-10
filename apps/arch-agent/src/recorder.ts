@@ -14,7 +14,7 @@
  * recently opened `subagent` tool span.
  */
 import { context, trace, SpanStatusCode, type Span } from '@opentelemetry/api';
-import { getRun, checkBudget, type RunState } from './run-state.ts';
+import { getRun, checkBudget, addLlmCall, type RunState } from './run-state.ts';
 import { emit, spanId, summarise, toolTarget } from './pipeline-trace.ts';
 
 const MAX = 6000;
@@ -164,7 +164,7 @@ export function createRecorder() {
             const u = m.usage ?? {};
             const cost = u.cost?.total ?? 0;
             const ms = s.llmStart ? Date.now() - s.llmStart : 0;
-            run.llmCalls.push({
+            addLlmCall(run, {
                 sessionId: id, agent: label(run, id), model: `${m.provider ?? ''}/${m.model ?? ''}`,
                 input: u.input ?? 0, output: u.output ?? 0, cacheRead: u.cacheRead ?? 0, cacheWrite: u.cacheWrite ?? 0, reasoning: u.reasoning ?? 0,
                 totalTokens: u.totalTokens ?? 0, cost, ms, at: new Date().toISOString(), ...(extra.costBasis ? { costBasis: extra.costBasis } : {}),

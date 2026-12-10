@@ -8,7 +8,7 @@
  */
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { getRun, writeJson, type RunState } from './run-state.ts';
+import { addRejected, getRun, nextEvidenceId, recordRead, writeJson, type RunState } from './run-state.ts';
 import * as T from './tools.ts';
 import { normalise } from './analysis.ts';
 import { candidateDetail, MAX_RANGE, neighbors, readLimit, signalContext, signalNames, statusLine, type Candidate, type Dossier } from './dossier.ts';
@@ -18,7 +18,7 @@ import { checkRule, normaliseRule, validateRegistry, validateRule as validateReg
 type Exec = (params: any, ctx: any) => T.Out;
 
 function evidenceResult(run: RunState, tool: string, args: unknown, sessionId: string, out: T.Out) {
-    const id = `E${run.evidence.size + 1}`;
+    const id = nextEvidenceId(run);
     const text = out.text();
     run.evidence.set(id, { id, tool, args, sessionId, paths: out.paths, lines: out.locs, chars: text.length });
     return { content: [{ type: 'text' as const, text: `evidence_id: ${id}\n${text}` }], details: { evidenceId: id } };
@@ -93,7 +93,7 @@ export default function archAgentExtension(pi: ExtensionAPI) {
         } as any);
     };
     const A = () => getRun().analysis;
-    const onRead = (p: string, s: number, e: number) => getRun().coverage?.record(p, s, e);
+    const onRead = (p: string, s: number, e: number) => recordRead(getRun(), p, s, e);
 
     analysisTool('repo_overview', 'Repo overview',
         'Languages, parts (server/client), declared modules and rules, what is ignored, structure metrics, top directories. Start here.',
@@ -386,7 +386,7 @@ export function describeResult(o: T.Out, r: any, limit: number) {
 }
 
 function reject(run: RunState, errors: string[], input: unknown) {
-    run.rejected.push({ at: new Date().toISOString(), errors, input });
+    addRejected(run, { at: new Date().toISOString(), errors, input });
     return textResult(`REJECTED, nothing written. Fix and call again:\n- ${errors.join('\n- ')}`, { rejected: true });
 }
 

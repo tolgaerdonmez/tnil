@@ -227,10 +227,23 @@ npm run arch-agent -- eval --run out/artemis/<run 1> --run out/artemis/<run 2>
 | `--model <provider/id>`, `--thinking <level>` | Model (default `openrouter-env/openai/gpt-6-luna`; `claude-code/<model>` runs on the Claude Agent SDK) and thinking level (default `high` for `rules`, `medium` for reviewers) |
 | `--budget-usd <n>`, `--budget-tokens <n>` | Stop when the run's LLM cost or tokens reach the cap (defaults 1 and 40,000,000; for `claude-code` the cost is the SDK's API-equivalent estimate) |
 | `--out <dir>`, `--run-id <id>` | Output directory (default `out/<repo>/<run id>/`, git-ignored) |
+| `--resume` | `analyze`: continue the interrupted run in `--out` from its journal (see [Durable runs](#durable-runs)); refused (exit code 2) when the journal is of another commit, model, reviewer interface or scope |
 | `--run <dir>` (repeatable), `--goldens <dir>` | `eval`: runs to score and the golden directory (default `analysis/goldens/<repo>`) |
 | `--phoenix <url>` | Phoenix collector (default `http://localhost:6006`) |
 
 The console prints the Phoenix trace id; open Phoenix, project `arch-agent`, to see a run as one trace: the run span, the rule-deriver or the review phase with one agent span per reviewer, and every LLM and tool call under it.
+
+## Durable runs
+
+Every run keeps a journal, `journal.jsonl` in its output directory (`src/journal.ts`): one JSON line per event, appended as it happens, so an interrupted or crashed run loses at most the units in flight.
+
+- `llm`: each finished model request with its tokens and cost (both backends, compactions and Jev's filter calls too), the moment it ends;
+- `read`, `rejected`: the review's read ranges (coverage) and the writes a validator refused;
+- `unit`: each reviewer unit that finished, with its findings, its dossier's verdicts and reading, and the evidence its session saw;
+- `meta`: the commit, model, reviewer interface and scope the review runs on.
+
+`analyze --resume` (with the same `--out`) rebuilds the deterministic part (rule checks, dossiers), restores the finished units and every journaled call, and reviews only the other units. The restored calls count against `--budget-usd`, so a resume continues the budget instead of starting a new one: a run that had spent $0.80 of $1 has $0.20 left after a resume. A unit that was in flight is reviewed again (the calls it made stay counted); a request in flight when the process died is not in the journal, since its cost never reached arch-agent. Evidence ids continue after the restored ones. A run without `--resume` starts the journal over.
+[arch-reference-agent](../arch-reference-agent/README.md) writes the same journal per run directory, and [tnil](../tnil/README.md#durable-runs) `check --resume` resumes both through the pipeline.
 
 ## Pipeline trace
 
