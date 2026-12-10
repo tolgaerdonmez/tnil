@@ -1,0 +1,299 @@
+/**
+ * Claude Agent SDK sessions: the `claude-code/<model>` backend of newSession() (src/session.ts).
+ *
+ * A ClaudeSession has the four members callers use on a pi session (sessionId, prompt, subscribe, dispose) and runs one
+ * SDK query() in streaming-input mode: prompt() sends a user message and resolves on the turn's result message.
+ * The session uses the Claude Code login of this machine (`claude auth login`); tnil never reads or stores a Claude
+ * credential. It is isolated from the user's Claude Code setup: no built-in tools (tools: []), only tnil's own tools as
+ * an in-process MCP server, no settings files, no CLAUDE.md, no auto memory, no saved transcript, tnil's own system prompt.
+ *
+ * Cost: the SDK's result carries running token and cost totals per model (modelUsage, cumulative across the turns of a
+ * streaming-input session); each turn's increase becomes one LLM call in the run, priced at the SDK's API-equivalent
+ * estimate (costBasis "api-equivalent estimate"), which the stage budget then caps. On a plan that is a weight, not a bill.
+ *
+ * Plan limits: a rate-limit event that announces paid extra usage trips the usage gate (usage-gate.ts), which pauses
+ * every Claude session and asks; a plan limit reached with no extra usage stops the run. Model ids must be full
+ * (claude-haiku-5-5, not haiku or fable), and no fallback model is set, so a run never bills a model it did not name.
+ */
+import { randomUUID } from 'node:crypto';
+import { APP } from '../app.ts';
+import { getRun, totals } from '../run-state.ts';
+import { createRecorder } from '../recorder.ts';
+import { blockedByHooks, collectTools, zodShape } from './tool-bridge.ts';
+import { DECLINED, readRateLimit, usageGate, type Interruptible } from './usage-gate.ts';
+
+export const CLAUDE_PROVIDER = 'claude-code';
+export const COST_BASIS = 'api-equivalent estimate';
+const MODEL_ID = /^claude-(haiku|sonnet|opus)-\d+(-\d+)*$/;
+
+/** Throws unless `id` is a full Claude model id (claude-haiku-5-5); aliases and Fable are refused. */
+export function checkClaudeModel(id: string): void {
+    if (!MODEL_ID.test(id)) {
+        throw new Error(`${CLAUDE_PROVIDER}/${id}: give a full Claude model id such as claude-haiku-5-5, claude-sonnet-5-5 or claude-opus-5-5; aliases (haiku, sonnet, opus, best, default) and Fable are refused, so a run never bills a model it did not name`);
+    }
+}
+
+/** The model object newSession() and the callers read (provider, id, contextWindow). */
+export function claudeModel(id: string) {
+    checkClaudeModel(id);
+    return { provider: CLAUDE_PROVIDER, id, name: id, contextWindow: 200000 };
+}
+
+type Sdk = typeof import('@anthropic-ai/claude-agent-sdk');
+let sdkOverride: Sdk | undefined;
+
+/** Replaces the SDK (tests: a fake query() that spends nothing). */
+export function setClaudeSdk(sdk: Sdk | undefined): void {
+    sdkOverride = sdk;
+}
+
+async function loadSdk(): Promise<Sdk> {
+    if (sdkOverride) return sdkOverride;
+    try {
+        return await import('@anthropic-ai/claude-agent-sdk');
+    } catch (e) {
+        throw new Error(`the claude-code provider needs @anthropic-ai/claude-agent-sdk; run npm ci in ${APP} (${(e as Error).message})`);
+    }
+}
+
+const EFFORT: Record<string, 'low' | 'medium' | 'high' | 'xhigh' | 'max'> = { off: 'low', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+
+/** Default turn caps per session: a turn is one model round trip with its tool calls. */
+export const MAX_TURNS = 40;
+
+/** Feeds user messages into a streaming-input query. */
+class Inbox implements AsyncIterable<any> {
+    private queue: any[] = [];
+    private waiting: ((r: IteratorResult<any>) => void) | null = null;
+    private closed = false;
+    push(m: any): void {
+        if (this.closed) return;
+        if (this.waiting) { const w = this.waiting; this.waiting = null; w({ value: m, done: false }); } else this.queue.push(m);
+    }
+    close(): void {
+        this.closed = true;
+        if (this.waiting) { const w = this.waiting; this.waiting = null; w({ value: undefined, done: true }); }
+    }
+    [Symbol.asyncIterator](): AsyncIterator<any> {
+        return {
+            next: () => {
+                if (this.queue.length) return Promise.resolve({ value: this.queue.shift(), done: false });
+                if (this.closed) return Promise.resolve({ value: undefined, done: true });
+                return new Promise((resolve) => { this.waiting = resolve; });
+            },
+        };
+    }
+}
+
+const rec = createRecorder();
+let authLogged = false;
+
+function describeAuth(a: any): string {
+    if (a?.apiProvider && a.apiProvider !== 'firstParty') return `${a.apiProvider} credentials`;
+    if (a?.apiKeySource) return `API key (${a.apiKeySource})`;
+    if (a?.subscriptionType) return `Claude plan (${a.subscriptionType})`;
+    return a?.tokenSource ? `login (${a.tokenSource})` : 'unknown login';
+}
+
+export interface ClaudeSessionOptions {
+    modelId: string;
+    thinking: string;
+    systemPrompt: string;
+    /** Tool names the session may call. */
+    tools: string[];
+    /** The pi extension factories that define the tools. */
+    extensions: ((pi: any) => void)[];
+    maxTurns?: number;
+}
+
+export interface Usage { inputTokens?: number; outputTokens?: number; thinkingTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number; costUSD?: number }
+
+/** The per-model increase of the SDK's running totals since the previous result. */
+export function usageDelta(prev: Record<string, Usage>, cur: Record<string, Usage>): { model: string; input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number; cost: number }[] {
+    const out = [];
+    for (const [model, u] of Object.entries(cur ?? {})) {
+        const p = prev[model] ?? {};
+        const d = (k: keyof Usage) => Math.max(0, (u[k] ?? 0) - (p[k] ?? 0));
+        const row = { model, input: d('inputTokens'), output: d('outputTokens'), reasoning: d('thinkingTokens'), cacheRead: d('cacheReadInputTokens'), cacheWrite: d('cacheCreationInputTokens'), cost: d('costUSD') };
+        if (row.input || row.output || row.cacheRead || row.cacheWrite || row.cost) out.push(row);
+    }
+    return out;
+}
+
+export async function newClaudeSession(opts: ClaudeSessionOptions) {
+    checkClaudeModel(opts.modelId);
+    const sdk = await loadSdk();
+    const gate = usageGate();
+    const sessionId = randomUUID();
+    const modelId = opts.modelId;
+    const { tools, hooks } = collectTools(opts.extensions);
+    const names = opts.tools.filter((n) => tools.has(n));
+    const subscribers = new Set<(e: any) => void>();
+    const fire = (e: any) => { for (const f of subscribers) { try { f(e); } catch { /* a logger must not stop the session */ } } };
+    const abort = new AbortController();
+    let interrupted = false;
+    let calls = 0;
+    const ctx = { sessionManager: { getSessionId: () => sessionId }, abort: () => { void handle.interrupt(); }, model: { provider: CLAUDE_PROVIDER, id: modelId } };
+
+    const sdkTools = names.map((name) => {
+        const t = tools.get(name)!;
+        return sdk.tool(name, t.description, zodShape(t.parameters) as any, async (args: any) => {
+            const toolCallId = `${sessionId}:${++calls}`;
+            const blocked = rec.blocked(name) ?? (await blockedByHooks(hooks, { toolName: name, toolCallId, input: args }, ctx));
+            if (blocked) return { content: [{ type: 'text', text: `blocked: ${blocked}` }], isError: true };
+            fire({ type: 'tool_execution_start', toolName: name, toolCallId, args });
+            rec.toolStart(sessionId, toolCallId, name, args);
+            let result: { content?: any[]; details?: Record<string, any> };
+            let isError = false;
+            try {
+                result = await t.execute(toolCallId, args, abort.signal, undefined, ctx);
+            } catch (e) {
+                isError = true;
+                result = { content: [{ type: 'text', text: (e as Error).message }], details: {} };
+            }
+            rec.toolEnd(sessionId, toolCallId, name, result, isError);
+            fire({ type: 'tool_execution_end', toolName: name, toolCallId, result, isError });
+            const content = (result.content ?? []).filter((c: any) => c.type === 'text' || c.type === 'image');
+            return { content: content.length ? content : [{ type: 'text', text: '' }], ...(isError ? { isError: true } : {}) } as any;
+        });
+    });
+
+    const run0 = getRun();
+    const inbox = new Inbox();
+    // Claude Code's own environment, with the isolation flags; never its retry watchdog, which would wait out a plan limit.
+    const env: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_AGENT_SDK_CLIENT_APP: 'tnil' };
+    delete env.CLAUDE_CODE_RETRY_WATCHDOG;
+    const q = sdk.query({
+        prompt: inbox,
+        options: {
+            model: modelId,
+            systemPrompt: opts.systemPrompt,
+            tools: [],
+            mcpServers: { tnil: sdk.createSdkMcpServer({ name: 'tnil', version: '1.0.0', tools: sdkTools, alwaysLoad: true }) },
+            allowedTools: names.map((n) => `mcp__tnil__${n}`),
+            permissionMode: 'dontAsk',
+            settingSources: [],
+            strictMcpConfig: true,
+            persistSession: false,
+            effort: EFFORT[opts.thinking] ?? 'medium',
+            maxTurns: opts.maxTurns ?? MAX_TURNS,
+            maxBudgetUsd: Math.max(0.01, run0.budget.usd - totals(run0).cost),
+            abortController: abort,
+            cwd: APP,
+            env,
+        } as any,
+    });
+
+    if (!authLogged) {
+        authLogged = true;
+        if (process.env.ANTHROPIC_API_KEY) console.log('claude: ANTHROPIC_API_KEY is set, so Claude Code bills that API key, not a Claude plan');
+        void Promise.resolve().then(() => (q as any).accountInfo?.()).then((a: any) => { if (a) console.log(`claude: signed in with ${describeAuth(a)}; tnil pauses and asks before paid extra usage`); }, () => {});
+    }
+
+    type Pending = { resolve: (r: any) => void; reject: (e: Error) => void };
+    let pending = null as Pending | null;
+    const failPending = (e: Error) => { const p = pending; pending = null; p?.reject(e); };
+    let totalsSoFar: Record<string, Usage> = {};
+    let replyText = '';
+    let turnTools: string[] = [];
+
+    const stopForPlanLimit = (info: any) => {
+        const run = getRun();
+        const resets = info?.resetsAt ? `; it resets at ${new Date(info.resetsAt * 1000).toISOString()}` : '';
+        run.budgetExceeded ??= `the Claude plan's ${info?.rateLimitType ?? 'usage'} limit is reached${resets}`;
+        gate.interruptAll();
+    };
+
+    const onResult = (m: any) => {
+        const run = getRun();
+        const rows = usageDelta(totalsSoFar, m.modelUsage ?? {});
+        totalsSoFar = structuredClone(m.modelUsage ?? {});
+        const stopReason = m.subtype === 'success' ? (m.is_error ? 'error' : 'stop') : m.subtype;
+        const content = [{ type: 'text', text: replyText }, ...turnTools.map((n) => ({ type: 'toolCall', name: n, arguments: {} }))];
+        for (const r of rows.length ? rows : [{ model: modelId, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }]) {
+            rec.llmEnd(sessionId, {
+                provider: CLAUDE_PROVIDER, model: r.model, stopReason, errorMessage: m.is_error ? String(m.result ?? m.errors?.join('; ') ?? '') : undefined, content,
+                usage: { input: r.input, output: r.output, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, reasoning: r.reasoning, totalTokens: r.input + r.output + r.cacheRead + r.cacheWrite, cost: { total: r.cost } },
+            }, { costBasis: COST_BASIS });
+        }
+        if (m.subtype === 'error_max_budget_usd') run.budgetExceeded ??= `the session reached what was left of the budget of $${run.budget.usd}`;
+        if (m.subtype === 'error_max_turns') console.log(`  [${rec.label(sessionId)}] stopped after ${m.num_turns} turns (maxTurns)`);
+        const p = pending;
+        pending = null;
+        p?.resolve(m);
+    };
+
+    const loop = (async () => {
+        try {
+            for await (const m of q as AsyncIterable<any>) {
+                if (m.type === 'assistant') {
+                    // Token counts come from the result's running totals, so assistant messages only give the reply and tool names.
+                    for (const c of m.message?.content ?? []) {
+                        if (c.type === 'text' && c.text) replyText = c.text;
+                        if (c.type === 'tool_use') turnTools.push(String(c.name).replace(/^mcp__tnil__/, ''));
+                    }
+                } else if (m.type === 'rate_limit_event') {
+                    const what = readRateLimit(m.rate_limit_info);
+                    if (what === 'extra-usage') void gate.trip();
+                    else if (what === 'plan-limit') stopForPlanLimit(m.rate_limit_info);
+                } else if (m.type === 'result') onResult(m);
+            }
+            failPending(new Error('the Claude session ended before its turn finished'));
+        } catch (e) {
+            failPending(e instanceof Error ? e : new Error(String(e)));
+        }
+    })();
+
+    const turn = (text: string): Promise<any> => new Promise((resolve, reject) => {
+        pending = { resolve, reject };
+        replyText = '';
+        turnTools = [];
+        interrupted = false;
+        inbox.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null });
+    });
+
+    const handle: Interruptible & { interrupt(): Promise<void> } = {
+        async interrupt() {
+            if (!pending) return;
+            interrupted = true;
+            try { await (q as any).interrupt?.(); } catch { /* the turn ended already */ }
+        },
+    };
+    gate.sessions.add(handle);
+
+    const stopDeclined = () => { getRun().budgetExceeded ??= DECLINED; };
+
+    return {
+        sessionId,
+        subscribe(fn: (e: any) => void) { subscribers.add(fn); return () => subscribers.delete(fn); },
+        async prompt(text: string): Promise<void> {
+            if (!(await gate.wait())) { stopDeclined(); return; }
+            if (getRun().budgetExceeded) return;
+            let message = text;
+            for (;;) {
+                rec.agentStart(sessionId, message);
+                rec.llmStart(sessionId, { provider: CLAUDE_PROVIDER, modelId, thinking: opts.thinking, messages: [{ role: 'user', content: message }] });
+                let r: any;
+                try { r = await turn(message); } finally { rec.settled(sessionId, replyText); }
+                const paused = interrupted || gate.asking;
+                if (!paused) {
+                    if (r.subtype === 'error_during_execution' || (r.subtype === 'success' && r.is_error)) {
+                        if (getRun().budgetExceeded) return;
+                        throw new Error(`Claude session failed: ${String(r.result ?? r.errors?.join('; ') ?? r.subtype)}`);
+                    }
+                    return;
+                }
+                // Interrupted by the usage gate (or the plan limit): wait for the answer, then pick up where it stopped.
+                if (!(await gate.wait())) { stopDeclined(); return; }
+                if (getRun().budgetExceeded) return;
+                message = 'You were paused for a moment. Continue your task where you stopped.';
+            }
+        },
+        dispose(): void {
+            gate.sessions.delete(handle);
+            inbox.close();
+            try { (q as any).close?.(); } catch { /* already closed */ }
+            void loop;
+        },
+    };
+}

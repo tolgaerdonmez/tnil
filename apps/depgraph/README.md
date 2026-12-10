@@ -163,6 +163,15 @@ agent:                    # read by arch-agent, see its README
   pairs: 3
   freeReads: 6
   budgetUsd: 2
+llm:                      # read by tnil: how it runs its LLM stages, see its README; its flags win
+  enabled: true
+  reference: true
+  provider: claude-code   # or openrouter (the default)
+  models:                 # reviewer, orchestrator, mapper, reducer, assigner, finder, synthesizer
+    reviewer: claude-code/claude-haiku-5-5
+    synthesizer: claude-code/claude-opus-5-5
+  budgetUsd: 10
+  maxParallelSubagents: 4
 ```
 
 Fix first has no per-kind weight: it ranks on the priority and lets at most two items of one kind stand in any five places, so `max` and `minScore` are the knobs per kind.

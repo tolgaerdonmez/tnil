@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import {
     checkRuleIds, CLUSTERING_SEEDS, ConfigError, configYaml, defaultConfig, findConfigDir, HISTORY_MONTHS, initConfigYaml, INIT_GROUP_LOADER,
-    loadConfig, resolveFile,
+    loadConfig, loadLlmFile, resolveFile,
 } from '../src/config.js';
 import { ARCH_DEFAULTS } from '../src/arch/tuning.js';
 import { GROUP_DEFAULTS } from '../src/groups/loader.js';
@@ -139,6 +139,9 @@ test('the full example: every section maps to TnilConfig, overrides list the key
     ]);
     assert.deepEqual(config.rules, { 'module-access': { enabled: false } });
     assert.deepEqual(config.agent, { scope: 'server', candidates: 6, pairs: 3, freeReads: 6, budgetUsd: 2 });
+    assert.deepEqual(config.llm, {
+        enabled: true, reference: true, provider: 'claude-code', models: { reviewer: 'claude-code/claude-haiku-5-5', synthesizer: 'claude-code/claude-opus-5-5' }, budgetUsd: 10, maxParallelSubagents: 4,
+    });
     assert.deepEqual(config.lint.toolsByLanguage, { java: ['pmd', 'lizard'], typescript: ['eslint'], python: [] });
     assert.deepEqual(config.lint.tools?.semgrep, {
         command: ['semgrep', 'scan', '--sarif', '--quiet', '--config', 'p/default', '.'], output: 'sarif', languages: ['python', 'typescript'], rootMarkers: ['.semgrep.yml'], timeout: 600,
@@ -148,7 +151,7 @@ test('the full example: every section maps to TnilConfig, overrides list the key
     assert.deepEqual(overrides, [...overrides].sort());
     for (const k of ['history.months', 'history.minShared', 'clustering.seeds', 'groups.genericNames.add', 'groups.genericNames.remove', 'drift.minGroupFiles',
         'fixFirst.limit', 'fixFirst.kinds.hotspot.max', 'fixFirst.kinds.coupling.enabled', 'fixFirst.suppress', 'rules.module-access.enabled',
-        'signals.entryLayers', 'signals.dataLayers', 'lint.backends', 'lint.tools.semgrep.command', 'lint.toolsByLanguage.python', 'agent.budgetUsd']) assert.ok(overrides.includes(k), `overrides should include ${k}`);
+        'signals.entryLayers', 'signals.dataLayers', 'lint.backends', 'lint.tools.semgrep.command', 'lint.toolsByLanguage.python', 'agent.budgetUsd', 'llm.provider', 'llm.models.synthesizer', 'llm.maxParallelSubagents']) assert.ok(overrides.includes(k), `overrides should include ${k}`);
     // Values equal to the built-ins are no override.
     for (const k of ['history.maxCommitFiles', 'history.minDegree', 'groups.minShare', 'drift.minDegree', 'groups.structuralNames.add']) {
         assert.ok(!overrides.includes(k), `overrides should not include ${k}`);
@@ -180,9 +183,28 @@ test('errors: unknown keys at every level name the key path', () => {
     rejects('fixFirst: { suppress: [{ paths: [a], reason: r, why: x }] }\n', 'fixFirst.suppress[0].why', /unknown key/);
     rejects('rules: { a: { enable: false } }\n', 'rules.a.enable', /unknown key/);
     rejects('agent: { budget: 2 }\n', 'agent.budget', /unknown key/);
+    rejects('llm: { max_parallel_subagents: 2 }\n', 'llm.max_parallel_subagents', /unknown key/);
+    rejects('llm: { models: { judge: claude-code/claude-haiku-5-5 } }\n', 'llm.models.judge', /unknown key/);
     rejects('lint: { backend: [eslint] }\n', 'lint.backend', /unknown key/);
     rejects('lint: { rules: { x: { level: error } } }\n', 'lint.rules.x.level', /unknown key/);
     rejects('lint: { tools: { eslint: { cmd: [x] } } }\n', 'lint.tools.eslint.cmd', /unknown key/);
+});
+
+test('errors: the llm: section', () => {
+    rejects('llm: { provider: hackatum }\n', 'llm.provider', /expected one of openrouter, claude-code/);
+    rejects('llm: { model: gpt-6-luna }\n', 'llm.model', /<provider>\/<model id>/);
+    rejects('llm: { models: { reviewer: haiku } }\n', 'llm.models.reviewer', /<provider>\/<model id>/);
+    rejects('llm: { budgetUsd: 0 }\n', 'llm.budgetUsd', /above 0/);
+    rejects('llm: { maxParallelSubagents: 0 }\n', 'llm.maxParallelSubagents', /whole number >= 1/);
+    rejects('llm: { enabled: yes }\n', 'llm.enabled', /true or false/);
+});
+
+test("tnil's user config: only version and llm:", () => {
+    const dir = cfg('version: 1\nllm:\n  provider: claude-code\n  budgetUsd: 3\n');
+    assert.deepEqual(loadLlmFile(path.join(dir, 'config.yml')), { provider: 'claude-code', budgetUsd: 3 });
+    assert.deepEqual(loadLlmFile(path.join(tmp, 'no-such-file.yml')), {});
+    const bad = cfg('history: { months: 3 }\n');
+    assert.throws(() => loadLlmFile(path.join(bad, 'config.yml')), /history: unknown key \(allowed: version, llm\)/);
 });
 
 test('errors: wrong types and out-of-range values', () => {

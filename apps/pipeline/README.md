@@ -1,7 +1,7 @@
 # One-command analysis (`pipeline`)
 
 Analyses a repository checkout with one command: it detects the languages, picks the matching linters and the repository's configuration, builds the dependency graph and viewer, checks the architecture rules and lists everything it did **not** analyse.
-It uses no LLM unless `--review` or `--reference` asks for one; with `--trace` it records every step of the run for the [pipeline replay](../pipeline-replay/README.md).
+It uses no LLM unless `--review` or `--reference` asks for one (tnil asks for the review by default); with `--trace` it records every step of the run for the [pipeline replay](../pipeline-replay/README.md).
 [tnil](../tnil/README.md) runs it for `tnil check`.
 
 ## Usage
@@ -29,7 +29,9 @@ python3 apps/pipeline/analyze.py /path/to/checkout
 | `--no-viewer` | Write depgraph's JSON files only, no viewer |
 | `--review` | Run arch-agent's LLM reviewers instead of the rule checks alone (needs a rule registry and a model key) |
 | `--reference` | With `--review`: run the [arch-reference-agent](../arch-reference-agent/README.md) swarm; its `ranked.json` feeds depgraph's Fix first instead of arch-agent's findings |
-| `--model <p/id>`, `--budget-usd <n>`, `--scope <part>` | Model (default `hackatum/gpt-6-luna`), cost cap of each LLM stage (default 2) and part of the declared modules (default `server`) for `--review` and `--reference` |
+| `--model <p/id>`, `--budget-usd <n>`, `--scope <part>` | Model of every LLM role (default `openrouter-env/openai/gpt-6-luna`, needs `OPENROUTER_API_KEY`; `claude-code/<model>` runs on the Claude Agent SDK), cost cap of each LLM stage (default 1) and part of the declared modules (default `server`) for `--review` and `--reference` |
+| `--reviewer-model`, `--orchestrator-model`, `--mapper-model`, `--reducer-model`, `--assigner-model`, `--finder-model`, `--synthesizer-model` | Model of one role (default `--model`): arch-agent's reviewers, then the swarm's roles |
+| `--max-parallel-subagents <n>` | Cap on the LLM sessions of a stage running at once (default: each stage's own) |
 | `--trace` | Write the [pipeline trace](../pipeline-replay/README.md) `trace.jsonl` (every stage and every step of the lint aggregator, depgraph, arch-agent and arch-reference-agent, under one run id), send its spans to Phoenix (`--phoenix URL`, default `http://localhost:6006`; `--no-phoenix`; `--project NAME`, default `hackatum26-pipeline`) and pack the replay page `replay/index.html`. Needs `npm ci` in `apps/pipeline-replay` for the export and the page |
 | `--verbose` | Also print every stage's output to stderr, as `[stage] line` |
 
@@ -92,7 +94,7 @@ The group loader `group-loader.js` does not run, since the pipeline does not pas
 
 ## Known limits
 
-- The AI review and the reference swarm run only when asked for (`--review`, `--reference`): they cost budget.
+- The AI review and the reference swarm run only when asked for (`--review`, `--reference`; tnil asks for the review unless `--no-llm`): they cost budget. A swarm that stops early (budget, Claude plan limit, declined paid extra usage) is a partial `reference` stage, and Fix first keeps the review's findings.
 - A rule registry has to be derived once per repository (`arch-agent rules`, which calls an LLM) and reviewed; arch-agent checks the part `server` of the declared modules.
 - A generated ignore file comes from heuristics; it can leave out too much or too little until someone reviews it.
 

@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { describeLlm, isTrusted, PROVIDER_DEFAULTS, resolveLlm, ROLES, trust, withoutClaude } from '../src/analysis/settings.ts';
+
+const tmp = mkdtempSync(path.join(tmpdir(), 'tnil-settings-'));
+after(() => rmSync(tmp, { recursive: true, force: true }));
+const LUNA = 'openrouter-env/openai/gpt-6-luna';
+const H = 'claude-code/claude-haiku-5-5', S = 'claude-code/claude-sonnet-5-5', O = 'claude-code/claude-opus-5-5';
+
+test('defaults: LLM stages on, GPT-6 Luna on OpenRouter for every role, $1 per stage, no cap, no swarm', () => {
+    const s = resolveLlm({});
+    assert.equal(s.enabled, true);
+    assert.equal(s.explicit, false);
+    assert.equal(s.reference, false);
+    assert.equal(s.provider, 'openrouter');
+    assert.deepEqual(Object.values(s.models), ROLES.map(() => LUNA));
+    assert.equal(s.budgetUsd, 1);
+    assert.equal(s.maxParallelSubagents, null);
+    assert.equal(s.needsTrust, false);
+});
+
+test('claude-code: Haiku for reviewers, mappers, finder, orchestrator and assigners; Sonnet reducer; Opus synthesizer', () => {
+    const s = resolveLlm({ provider: 'claude-code' });
+    assert.deepEqual(s.models, { reviewer: H, orchestrator: H, mapper: H, reducer: S, assigner: H, finder: H, synthesizer: O });
+    assert.equal(s.budgetUsd, PROVIDER_DEFAULTS['claude-code'].budgetUsd);
+    assert.equal(s.explicit, true, 'a provider flag asks for the LLM stages');
+    assert.equal(s.needsTrust, false, 'a flag is the user\'s own choice');
+});
+
+test('precedence: flag > repository > user > default, key by key', () => {
+    const repo = { budgetUsd: 3, maxParallelSubagents: 4, models: { reducer: 'openrouter-env/openai/gpt-6-sol' } };
+    const user = { budgetUsd: 5, maxParallelSubagents: 2, reference: true, model: 'openrouter-env/anthropic/claude-haiku-5.5' };
+    const s = resolveLlm({ maxParallelSubagents: 1 }, repo, user);
+    assert.equal(s.budgetUsd, 3);
+    assert.equal(s.sources.budgetUsd, 'repo');
+    assert.equal(s.maxParallelSubagents, 1);
+    assert.equal(s.reference, true);
+    assert.equal(s.sources.reference, 'user');
+    assert.equal(s.models.reducer, 'openrouter-env/openai/gpt-6-sol');
+    assert.equal(s.models.reviewer, 'openrouter-env/anthropic/claude-haiku-5.5');
+    assert.equal(s.sources.models.reviewer, 'user');
+    const f = resolveLlm({ model: LUNA, roleModels: { synthesizer: 'openrouter-env/openai/gpt-6-sol' } }, repo, user);
+    assert.equal(f.models.reducer, LUNA, '--model wins over the repository\'s role model');
+    assert.equal(f.models.synthesizer, 'openrouter-env/openai/gpt-6-sol', '--role-model wins over --model');
+});
+
+test('models of another provider than the chosen one are left out, with a note', () => {
+    const s = resolveLlm({ provider: 'openrouter' }, { models: { synthesizer: O } });
+    assert.equal(s.models.synthesizer, LUNA);
+    assert.deepEqual(s.notes, ["the repository's llm.models.synthesizer (claude-code/claude-opus-5-5) is not used: the provider is openrouter"]);
+    // A model alone picks its provider.
+    assert.equal(resolveLlm({}, { model: S }).provider, 'claude-code');
+    assert.equal(resolveLlm({ model: S }).models.synthesizer, S);
+});
+
+test('--no-llm and llm.enabled: false turn the stages off, and the swarm with them', () => {
+    assert.equal(resolveLlm({ llm: false }).enabled, false);
+    const s = resolveLlm({}, { enabled: false, reference: true });
+    assert.equal(s.enabled, false);
+    assert.equal(s.reference, false);
+    assert.equal(resolveLlm({}, { enabled: true }).explicit, true);
+    assert.equal(resolveLlm({ llm: true }).explicit, true);
+    assert.equal(resolveLlm({ reference: true }).explicit, true);
+    assert.equal(resolveLlm({}, { reference: true }).explicit, false);
+});
+
+test("only the repository's file selecting claude-code needs the user's confirmation", () => {
+    assert.equal(resolveLlm({}, { provider: 'claude-code' }).needsTrust, true);
+    assert.equal(resolveLlm({}, { model: O }).needsTrust, true);
+    assert.equal(resolveLlm({}, { provider: 'claude-code' }, { provider: 'claude-code' }).needsTrust, false, 'your own config selects it too');
+    assert.equal(resolveLlm({}, { provider: 'claude-code' }, { model: H }).needsTrust, false);
+    assert.equal(resolveLlm({ provider: 'claude-code' }, { provider: 'claude-code' }).needsTrust, false, 'the flag selects it');
+    assert.equal(resolveLlm({ provider: 'openrouter' }, { provider: 'claude-code' }).needsTrust, false, 'the flag overrides it');
+    assert.equal(resolveLlm({ llm: false }, { provider: 'claude-code' }).needsTrust, false, 'no LLM stage, nothing to confirm');
+    assert.equal(resolveLlm({}, {}, { provider: 'claude-code' }).needsTrust, false, 'your own config alone');
+});
+
+test("without the confirmation the repository's claude-code choices are dropped, its other keys kept", () => {
+    const repo = { provider: 'claude-code' as const, model: S, models: { synthesizer: O, reducer: 'openrouter-env/openai/gpt-6-sol' }, budgetUsd: 2, reference: true };
+    assert.deepEqual(withoutClaude(repo), { budgetUsd: 2, reference: true, models: { reducer: 'openrouter-env/openai/gpt-6-sol' } });
+    const s = resolveLlm({}, withoutClaude(repo));
+    assert.equal(s.provider, 'openrouter');
+    assert.equal(s.needsTrust, false);
+    assert.equal(s.models.reducer, 'openrouter-env/openai/gpt-6-sol');
+});
+
+test('the confirmation is remembered per repository root', () => {
+    const dir = path.join(tmp, 'config');
+    assert.equal(isTrusted('/src/a', dir), false);
+    trust('/src/a', dir);
+    assert.equal(isTrusted('/src/a', dir), true);
+    assert.equal(isTrusted('/src/b', dir), false);
+    trust('/src/b', dir);
+    assert.equal(isTrusted('/src/a', dir), true);
+});
+
+test('the progress line names the provider, the models in use and the budget', () => {
+    assert.equal(describeLlm(resolveLlm({})), `openrouter (${LUNA}), budget $1 per stage`);
+    assert.equal(describeLlm(resolveLlm({ provider: 'claude-code', reference: true, maxParallelSubagents: 4 })),
+        'claude-code (reviewer claude-haiku-5-5, orchestrator claude-haiku-5-5, mapper claude-haiku-5-5, reducer claude-sonnet-5-5, assigner claude-haiku-5-5, finder claude-haiku-5-5, synthesizer claude-opus-5-5), budget $10 API-equivalent per stage, at most 4 sessions at once');
+});

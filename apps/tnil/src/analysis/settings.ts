@@ -1,0 +1,182 @@
+/**
+ * How tnil runs its LLM stages: the provider, the model of each role, the stage budget, the parallelism cap, and
+ * whether the LLM stages and the reference swarm run at all.
+ *
+ * Each setting comes from the first of: a flag of `tnil check`, the `llm:` section of the repository's
+ * .tnil/config.yml, the `llm:` section of the user's own config (${XDG_CONFIG_HOME:-~/.config}/tnil/config.yml), the
+ * built-in default. The LLM stages are on by default; missing prerequisites (a key, a rule registry) then skip them with
+ * a warning, unless the run asked for them explicitly (a flag or `enabled: true`), where they are an error.
+ *
+ * A repository's file alone must not put a run on the Claude plan of whoever runs tnil: when only the repository's
+ * file selects claude-code, tnil asks once per repository on the terminal (and remembers a yes), or, with no terminal,
+ * ignores the repository's provider and claude-code models.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+
+export const ROLES = ['reviewer', 'orchestrator', 'mapper', 'reducer', 'assigner', 'finder', 'synthesizer'] as const;
+export type Role = typeof ROLES[number];
+export const PROVIDERS = ['openrouter', 'claude-code'] as const;
+export type Provider = typeof PROVIDERS[number];
+
+/** The default model of the openrouter provider (and of every role under it). */
+export const DEFAULT_MODEL = 'openrouter-env/openai/gpt-6-luna';
+const HAIKU = 'claude-code/claude-haiku-5-5', SONNET = 'claude-code/claude-sonnet-5-5', OPUS = 'claude-code/claude-opus-5-5';
+
+/** Per provider: the model of each role and the budget of each LLM stage in US dollars (claude-code: an API-equivalent estimate). */
+export const PROVIDER_DEFAULTS: Record<Provider, { models: Record<Role, string>; budgetUsd: number }> = {
+    openrouter: { models: Object.fromEntries(ROLES.map((r) => [r, DEFAULT_MODEL])) as Record<Role, string>, budgetUsd: 1 },
+    'claude-code': {
+        models: { reviewer: HAIKU, orchestrator: HAIKU, mapper: HAIKU, reducer: SONNET, assigner: HAIKU, finder: HAIKU, synthesizer: OPUS },
+        budgetUsd: 10,
+    },
+};
+
+/** The `llm:` section of a config file, as depgraph's config.ts validates it. */
+export interface LlmConfig {
+    enabled?: boolean; reference?: boolean; provider?: Provider; model?: string;
+    models?: Partial<Record<Role, string>>; budgetUsd?: number; maxParallelSubagents?: number;
+}
+
+/** The LLM flags of `tnil check`; undefined: not given. */
+export interface LlmFlags {
+    /** true: --llm (kept for one release; the stages are on by default), false: --no-llm. */
+    llm?: boolean;
+    reference?: boolean;
+    provider?: Provider;
+    model?: string;
+    roleModels?: Partial<Record<Role, string>>;
+    budgetUsd?: number;
+    maxParallelSubagents?: number;
+}
+
+export type Source = 'flag' | 'repo' | 'user' | 'default';
+
+export interface LlmSettings {
+    enabled: boolean;
+    /** The run asked for the LLM stages (a flag or a config key), so missing prerequisites are errors, not a skip. */
+    explicit: boolean;
+    reference: boolean;
+    provider: Provider;
+    models: Record<Role, string>;
+    budgetUsd: number;
+    maxParallelSubagents: number | null;
+    sources: { provider: Source; models: Record<Role, Source>; budgetUsd: Source; maxParallelSubagents: Source; enabled: Source; reference: Source };
+    /** True when only the repository's file selects claude-code: the run may use it only after the user's confirmation. */
+    needsTrust: boolean;
+    notes: string[];
+}
+
+/** The provider a model id belongs to: claude-code/... runs on the Claude Agent SDK, anything else on pi. */
+export const providerOf = (model: string): Provider => (model.startsWith('claude-code/') ? 'claude-code' : 'openrouter');
+
+/** Resolves the settings from the flags, the repository's `llm:` and the user's `llm:`. */
+export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfig = {}): LlmSettings {
+    const notes: string[] = [];
+    const layers: [Source, LlmConfig][] = [['repo', repo], ['user', user]];
+
+    let provider: Provider = 'openrouter', providerSource: Source = 'default';
+    if (flags.provider) [provider, providerSource] = [flags.provider, 'flag'];
+    else if (flags.model) [provider, providerSource] = [providerOf(flags.model), 'flag'];
+    else {
+        for (const [src, c] of layers) {
+            const p = c.provider ?? (c.model ? providerOf(c.model) : undefined);
+            if (p) { [provider, providerSource] = [p, src]; break; }
+        }
+    }
+
+    const models = {} as Record<Role, string>;
+    const modelSources = {} as Record<Role, Source>;
+    const skipped = new Set<string>();
+    for (const role of ROLES) {
+        const candidates: [Source, string | undefined, string][] = [
+            ['flag', flags.roleModels?.[role], `--role-model ${role}`], ['flag', flags.model, '--model'],
+            ['repo', repo.models?.[role], `the repository's llm.models.${role}`], ['repo', repo.model, "the repository's llm.model"],
+            ['user', user.models?.[role], `your llm.models.${role}`], ['user', user.model, 'your llm.model'],
+        ];
+        let picked: [Source, string] | null = null;
+        for (const [src, m, what] of candidates) {
+            if (!m) continue;
+            if (providerOf(m) !== provider) { skipped.add(`${what} (${m})`); continue; }
+            picked = [src, m];
+            break;
+        }
+        [modelSources[role], models[role]] = picked ?? ['default', PROVIDER_DEFAULTS[provider].models[role]];
+    }
+    for (const s of skipped) notes.push(`${s} is not used: the provider is ${provider}`);
+
+    const first = <T>(flag: T | undefined, key: keyof LlmConfig, fallback: T): [T, Source] => {
+        if (flag !== undefined) return [flag, 'flag'];
+        for (const [src, c] of layers) if (c[key] !== undefined) return [c[key] as T, src];
+        return [fallback, 'default'];
+    };
+    const [budgetUsd, budgetSource] = first(flags.budgetUsd, 'budgetUsd', PROVIDER_DEFAULTS[provider].budgetUsd);
+    const [maxParallel, parallelSource] = first<number | null>(flags.maxParallelSubagents, 'maxParallelSubagents', null);
+    const [enabled, enabledSource] = first(flags.llm, 'enabled', true);
+    let [reference, referenceSource] = first(flags.reference, 'reference', false);
+    if (reference && !enabled) {
+        notes.push('the reference swarm is off because the LLM stages are off');
+        reference = false;
+    }
+    const explicit = enabled && (enabledSource !== 'default' || providerSource === 'flag' || !!flags.roleModels && Object.keys(flags.roleModels).length > 0 || (reference && referenceSource === 'flag'));
+    const userSelectsClaude = user.provider === 'claude-code' || (!!user.model && providerOf(user.model) === 'claude-code');
+    const needsTrust = enabled && provider === 'claude-code' && providerSource === 'repo' && !userSelectsClaude;
+    return {
+        enabled, explicit, reference, provider, models, budgetUsd, maxParallelSubagents: maxParallel,
+        sources: { provider: providerSource, models: modelSources, budgetUsd: budgetSource, maxParallelSubagents: parallelSource, enabled: enabledSource, reference: referenceSource },
+        needsTrust, notes,
+    };
+}
+
+/** The repository's `llm:` without claude-code: what is left when its choice of claude-code is not confirmed. */
+export function withoutClaude(repo: LlmConfig): LlmConfig {
+    const models = Object.fromEntries(Object.entries(repo.models ?? {}).filter(([, m]) => m && providerOf(m) !== 'claude-code'));
+    const { provider, model, models: _m, ...rest } = repo;
+    return {
+        ...rest,
+        ...(provider && provider !== 'claude-code' ? { provider } : {}),
+        ...(model && providerOf(model) !== 'claude-code' ? { model } : {}),
+        ...(Object.keys(models).length ? { models } : {}),
+    };
+}
+
+/** tnil's user configuration directory: ${XDG_CONFIG_HOME:-~/.config}/tnil. */
+export function userConfigDir(env: Record<string, string | undefined> = process.env): string {
+    return path.join(env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'tnil');
+}
+
+const TRUST_FILE = 'trusted-repositories.json';
+
+interface TrustFile { claudeCode?: Record<string, string> }
+
+function readTrust(dir: string): TrustFile {
+    try { return JSON.parse(readFileSync(path.join(dir, TRUST_FILE), 'utf8')) as TrustFile; } catch { return {}; }
+}
+
+/** Whether the user confirmed once that this repository's .tnil may select claude-code. */
+export function isTrusted(root: string, dir = userConfigDir()): boolean {
+    return !!readTrust(dir).claudeCode?.[root];
+}
+
+/** Remembers the user's yes for this repository. */
+export function trust(root: string, dir = userConfigDir()): void {
+    const t = readTrust(dir);
+    t.claudeCode = { ...(t.claudeCode ?? {}), [root]: new Date().toISOString() };
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, TRUST_FILE), tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(t, null, 2) + '\n');
+    renameSync(tmp, file);
+}
+
+export const userConfigFile = (env: Record<string, string | undefined> = process.env): string => path.join(userConfigDir(env), 'config.yml');
+export const hasUserConfig = (env: Record<string, string | undefined> = process.env): boolean => existsSync(userConfigFile(env));
+
+/** One line that says how the LLM stages run, for the progress output. */
+export function describeLlm(s: LlmSettings): string {
+    const roles = s.reference ? ROLES : (['reviewer'] as const);
+    const distinct = [...new Set(roles.map((r) => s.models[r]))];
+    const models = distinct.length === 1 ? distinct[0] : roles.map((r) => `${r} ${s.models[r].replace(/^claude-code\//, '')}`).join(', ');
+    const budget = s.provider === 'claude-code' ? `$${s.budgetUsd} API-equivalent per stage` : `$${s.budgetUsd} per stage`;
+    return `${s.provider} (${models}), budget ${budget}${s.maxParallelSubagents ? `, at most ${s.maxParallelSubagents} sessions at once` : ''}`;
+}

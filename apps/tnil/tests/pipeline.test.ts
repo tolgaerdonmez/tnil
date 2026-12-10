@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { defaultWorkDir, findConfigDir, nameFromRemote, NO_HISTORY_WARNING, pipelineArgs, REPO_ROOT, resolveTarget, runAnalysis } from '../src/analysis/pipeline.ts';
+import { defaultWorkDir, findConfigDir, llmMissing, llmSettings, watchQuestions, nameFromRemote, NO_HISTORY_WARNING, pipelineArgs, REPO_ROOT, resolveTarget, runAnalysis } from '../src/analysis/pipeline.ts';
+import { isTrusted, resolveLlm } from '../src/analysis/settings.ts';
 import { select } from '../src/analysis/recommend.ts';
 import { buildReport, renderJson } from '../src/analysis/render.ts';
 import { TnilError, type AnalysisOptions } from '../src/contract.ts';
@@ -45,9 +46,18 @@ function makeRepo(dir: string): void {
 }
 
 const options = (o: Partial<AnalysisOptions> = {}): AnalysisOptions => ({
-    directory: repo, workDir: work(), viewer: false, lint: false, llm: false, model: 'hackatum/gpt-6-luna', scope: 'server',
-    budgetUsd: 2, historyMonths: 12, verbose: false, log: () => {}, ...o,
+    directory: repo, workDir: work(), viewer: false, lint: false, llm: { llm: false }, scope: 'server',
+    historyMonths: 12, verbose: false, log: () => {}, ...o,
 });
+
+/** Runs fn with env variables set (undefined: removed), then restores them. */
+async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
+    const old = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+    for (const [k, v] of Object.entries(vars)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    try { return await fn(); } finally {
+        for (const [k, v] of Object.entries(old)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+}
 
 function filesUnder(dir: string): string[] {
     return readdirSync(dir, { recursive: true, withFileTypes: true }).filter((d) => d.isFile()).map((d) => path.join(d.parentPath, d.name));
@@ -55,6 +65,8 @@ function filesUnder(dir: string): string[] {
 
 before(() => {
     tmp = mkdtempSync(path.join(tmpdir(), 'tnil-pipeline-'));
+    // The user's own tnil config and trust file must not reach the tests.
+    process.env.XDG_CONFIG_HOME = path.join(tmp, 'xdg');
     repo = path.join(tmp, 'shop');
     makeRepo(repo);
 });
@@ -105,7 +117,7 @@ test('with the viewer: viewerDir holds index.html', { skip }, async () => {
 test('two runs give the same JSON report, also from different working directories', { skip }, async () => {
     const json = async (): Promise<string> => {
         const a = await runAnalysis(options());
-        const opts = { top: 'all' as const, minScore: 0, lint: false, llm: false, reference: false, historyMonths: 12 };
+        const opts = { top: 'all' as const, minScore: 0, lint: false, llm: false, reference: false, aiProvider: null, historyMonths: 12 };
         return renderJson(buildReport(a, select(a.recommendations, { top: 'all', minScore: 0, scope: '' }), opts, null));
     };
     assert.equal(await json(), await json());
@@ -182,17 +194,97 @@ test('a failing tool rejects with exit code 1 and its last output lines in the l
     await assert.rejects(runAnalysis(options({ workDir: path.join(file, 'work') })), (e) => e instanceof TnilError && e.exitCode === 1 && /working directory/.test(e.message));
 });
 
-test('--llm preconditions are usage errors', { skip }, async () => {
-    await assert.rejects(runAnalysis(options({ llm: true })), (e) => e instanceof TnilError && e.exitCode === 2 && /rule registry/.test(e.message));
-    const key = process.env.CHECK24_LLM_API_KEY;
-    delete process.env.CHECK24_LLM_API_KEY;
-    try {
-        await assert.rejects(runAnalysis(options({ llm: true, name: 'artemis' })), (e) => e instanceof TnilError && e.exitCode === 2 && /CHECK24_LLM_API_KEY/.test(e.message));
-    } finally { if (key !== undefined) process.env.CHECK24_LLM_API_KEY = key; }
+test('LLM stages asked for explicitly: a missing prerequisite is a usage error', { skip }, async () => {
+    await assert.rejects(runAnalysis(options({ llm: { llm: true } })), (e) => e instanceof TnilError && e.exitCode === 2 && /rule registry/.test(e.message));
+    await withEnv({ OPENROUTER_API_KEY: undefined }, async () => {
+        await assert.rejects(runAnalysis(options({ llm: { llm: true }, name: 'artemis' })), (e) => e instanceof TnilError && e.exitCode === 2 && /OPENROUTER_API_KEY/.test(e.message));
+        await assert.rejects(runAnalysis(options({ llm: { provider: 'openrouter' }, name: 'artemis' })), (e) => e instanceof TnilError && e.exitCode === 2 && /OPENROUTER_API_KEY/.test(e.message));
+    });
 });
 
-test('--reference needs --llm', { skip }, async () => {
-    await assert.rejects(runAnalysis(options({ reference: true, name: 'artemis' })), (e) => e instanceof TnilError && e.exitCode === 2 && /--reference needs --llm/.test(e.message));
+test('LLM stages on by default: a missing prerequisite skips them with a warning', { skip }, async () => {
+    const a = await withEnv({ OPENROUTER_API_KEY: undefined }, () => runAnalysis(options({ llm: {} })));
+    assert.equal(a.llm, null);
+    assert.deepEqual(a.warnings, ['the LLM stages did not run: they need a rule registry at '
+        + path.join(REPO_ROOT, 'analysis', 'rules', 'shop.yml') + " (derive one with arch-agent's rules command, or pass --name or --config); pass --no-llm to leave them out"]);
+    assert.deepEqual(a.stages, [{ name: 'depgraph', status: 'ok', detail: '' }]);
+});
+
+test('the missing prerequisite of the LLM stages, in order: registry, key, installs', () => {
+    const t = { name: 'shop', configDir: null, config: { registry: '/r.yml' } };
+    const s = resolveLlm({});
+    assert.match(llmMissing({ ...t, config: {} }, s, {})!.message, /rule registry/);
+    assert.match(llmMissing(t, s, {})!.message, /OPENROUTER_API_KEY .*openrouter-env\/openai\/gpt-6-luna/);
+    const claude = resolveLlm({ provider: 'claude-code' });
+    const m = llmMissing(t, claude, {});
+    // No key is needed for claude-code; the SDK must be installed in arch-agent.
+    if (m) assert.match(m.message, /arch-agent|Claude Agent SDK/);
+});
+
+test("a repository's .tnil that selects claude-code needs the user's yes once", { skip }, async () => {
+    const clone = path.join(tmp, 'claude-repo');
+    execFileSync('git', ['clone', '-q', repo, clone]);
+    mkdirSync(path.join(clone, '.tnil'), { recursive: true });
+    writeFileSync(path.join(clone, '.tnil', 'config.yml'), 'version: 1\nllm:\n  provider: claude-code\n  budgetUsd: 4\n');
+    const t = await resolveTarget({ directory: clone });
+    const asked: string[] = [];
+    // No terminal: the repository's claude-code choice is left out, the rest of its llm: stays.
+    const w1: string[] = [];
+    await llmSettings(t, options({ directory: clone, llm: {} }), w1);
+    assert.match(w1[0], /selects claude-code, which was not confirmed \(no terminal to ask on\), so the LLM stages use openrouter/);
+    assert.equal(isTrusted(t.root), false);
+    // A no keeps it out too, and is not remembered.
+    const w2: string[] = [];
+    await llmSettings(t, options({ directory: clone, llm: {}, confirm: async (q) => { asked.push(q); return false; } }), w2);
+    assert.match(w2[0], /was not confirmed, so/);
+    assert.equal(asked.length, 1);
+    assert.match(asked[0], /selects the claude-code provider/);
+    // A yes is remembered per repository: the next run does not ask.
+    const logs: string[] = [];
+    const w3: string[] = [];
+    await llmSettings(t, options({ directory: clone, llm: {}, log: (l) => logs.push(l), confirm: async (q) => { asked.push(q); return true; } }), w3);
+    assert.ok(!w3.some((w) => /not confirmed/.test(w)));
+    assert.match(logs.join('\n'), /claude-code allowed for/);
+    assert.equal(isTrusted(t.root), true);
+    await llmSettings(t, options({ directory: clone, llm: {}, confirm: async (q) => { asked.push(q); return true; } }), []);
+    assert.equal(asked.length, 2);
+    // The flag selects it too: no question at all.
+    const other = path.join(tmp, 'claude-repo-2');
+    execFileSync('git', ['clone', '-q', clone, other]);
+    mkdirSync(path.join(other, '.tnil'), { recursive: true });
+    writeFileSync(path.join(other, '.tnil', 'config.yml'), 'version: 1\nllm:\n  provider: claude-code\n');
+    const t2 = await resolveTarget({ directory: other });
+    // (asked for explicitly, the missing rule registry of this test repository is then an error, after the trust check)
+    await assert.rejects(llmSettings(t2, options({ directory: other, llm: { provider: 'claude-code' }, confirm: async (q) => { asked.push(q); return true; } }), []), /rule registry/);
+    assert.equal(asked.length, 2);
+    assert.equal(isTrusted(t2.root), false);
+});
+
+test("the stages' question about paid extra usage: asked on tnil's terminal, no without one", async () => {
+    const ask = async (confirm: ((q: string) => Promise<boolean>) | undefined) => {
+        const dir = path.join(tmp, `ask-${++n}`);
+        const logs: string[] = [];
+        const stop = watchQuestions(dir, { ...(confirm ? { confirm } : {}), log: (l) => logs.push(l) }, 5);
+        writeFileSync(path.join(dir, 'extra-usage.question.json'), JSON.stringify({ question: 'Continue with extra usage?' }));
+        const answer = path.join(dir, 'extra-usage.answer.json');
+        for (let i = 0; i < 200 && !existsSync(answer); i++) await new Promise((r) => setTimeout(r, 5));
+        stop();
+        return { answer: JSON.parse(readFileSync(answer, 'utf8')).continue, logs };
+    };
+    const questions: string[] = [];
+    assert.equal((await ask(async (q) => { questions.push(q); return true; })).answer, true);
+    assert.deepEqual(questions, ['Continue with extra usage?']);
+    assert.equal((await ask(async () => false)).answer, false);
+    const none = await ask(undefined);
+    assert.equal(none.answer, false);
+    assert.match(none.logs.join('\n'), /No terminal to ask on, so the answer is no; tnil writes a partial report/);
+});
+
+test('a bad llm: section of the .tnil config is a usage error', { skip }, async () => {
+    const dir = path.join(tmp, 'bad-llm');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'config.yml'), 'version: 1\nllm:\n  provider: hackatum\n');
+    await assert.rejects(runAnalysis(options({ config: dir, llm: {} })), (e) => e instanceof TnilError && e.exitCode === 2 && /llm\.provider: expected one of openrouter, claude-code/.test(e.message));
 });
 
 test("tnil's options map onto the pipeline's", () => {
@@ -201,8 +293,17 @@ test("tnil's options map onto the pipeline's", () => {
     assert.deepEqual(pipelineArgs(t, options()), [...base, '--no-lint', '--no-viewer']);
     assert.deepEqual(pipelineArgs(t, options({ lint: true, viewer: true })), base);
     assert.deepEqual(pipelineArgs(t, options({ lintFindings: '/f.json', verbose: true })), [...base, '--lint-findings', '/f.json', '--no-viewer', '--verbose']);
-    assert.deepEqual(pipelineArgs(t, options({ lint: true, llm: true, reference: true, budgetUsd: 0.4, scope: 'client' })),
-        [...base, '--no-viewer', '--review', '--model', 'hackatum/gpt-6-luna', '--budget-usd', '0.4', '--scope', 'client', '--reference']);
+    assert.deepEqual(pipelineArgs(t, options({ lint: true, scope: 'client' }), resolveLlm({ budgetUsd: 0.4 })),
+        [...base, '--no-viewer', '--review', '--model', 'openrouter-env/openai/gpt-6-luna', '--budget-usd', '0.4', '--scope', 'client']);
+    const roles = (m: Record<string, string>) => ['orchestrator', 'mapper', 'reducer', 'assigner', 'finder', 'synthesizer'].flatMap((r) => [`--${r}-model`, m[r]]);
+    const luna = 'openrouter-env/openai/gpt-6-luna';
+    assert.deepEqual(pipelineArgs(t, options({ lint: true }), resolveLlm({ reference: true, maxParallelSubagents: 3 })),
+        [...base, '--no-viewer', '--review', '--model', luna, '--budget-usd', '1', '--scope', 'server', '--max-parallel-subagents', '3',
+            ...roles({ orchestrator: luna, mapper: luna, reducer: luna, assigner: luna, finder: luna, synthesizer: luna }), '--reference']);
+    const h = 'claude-code/claude-haiku-5-5';
+    assert.deepEqual(pipelineArgs(t, options({ lint: true }), resolveLlm({ provider: 'claude-code', reference: true })),
+        [...base, '--no-viewer', '--review', '--model', h, '--budget-usd', '10', '--scope', 'server',
+            ...roles({ orchestrator: h, mapper: h, reducer: 'claude-code/claude-sonnet-5-5', assigner: h, finder: h, synthesizer: 'claude-code/claude-opus-5-5' }), '--reference']);
     assert.deepEqual(pipelineArgs(t, options({ lint: true, viewer: true, config: '/cfg' })), [...base, '--config', path.resolve('/cfg')]);
     assert.deepEqual(pipelineArgs(t, options({ lint: true, viewer: true, noConfig: true })), [...base, '--no-config']);
 });

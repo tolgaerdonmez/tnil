@@ -5,7 +5,7 @@ import { select, toRecommendations } from '../src/analysis/recommend.ts';
 import type { Analysis, CheckReport } from '../src/contract.ts';
 import { arch, ARTEMIS_TOP, artemisAnalysis, graph, noHistoryAnalysis } from './fixtures/arch.ts';
 
-const OPTIONS: CheckReport['options'] = { top: 1, minScore: 0.5, lint: false, llm: false, reference: false, historyMonths: 12 };
+const OPTIONS: CheckReport['options'] = { top: 1, minScore: 0.5, lint: false, llm: false, reference: false, aiProvider: null, historyMonths: 12 };
 const report = (a: Analysis, previewUrl: string | null, o: Partial<CheckReport['options']> = {}): CheckReport => {
     const options = { ...OPTIONS, ...o };
     return buildReport(a, select(a.recommendations, { top: options.top, minScore: options.minScore, scope: a.target.scope }), options, previewUrl);

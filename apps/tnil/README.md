@@ -3,7 +3,8 @@
 `tnil check` analyses a git checkout and prints what to fix first, with the file and line, then serves the graph view so each finding opens on its place in the dependency graph.
 It runs the team's [one-command analysis](../pipeline/README.md) (`apps/pipeline/analyze.py`) as a child process and prints the head of depgraph's "Fix first" list, which already ranks the findings of all the tools with a 0 to 1 score per item.
 The pipeline picks the configuration files and an ignore file for the repository, builds the graph with [depgraph](../depgraph/README.md) and runs [arch-agent](../arch-agent/README.md)'s deterministic rule checks when the repository has a rule registry.
-The default run uses no LLM, no key and no network; `--lint` adds the linters of the detected languages ([lint aggregator](../lint-aggregator/README.md)), `--llm` adds arch-agent's reviewers, and `--reference` (with `--llm`) adds the [arch-reference-agent](../arch-reference-agent/README.md) swarm, whose ranked fixes then make up Fix first's agent findings.
+The LLM stages run by default: arch-agent's reviewers on GPT-6 Luna through OpenRouter, or on Claude through the Claude Agent SDK with `--ai-provider claude-code` (see [LLM stages](#llm-stages)); `--no-llm` leaves them out, and then the run uses no LLM, no key and no network.
+`--lint` adds the linters of the detected languages ([lint aggregator](../lint-aggregator/README.md)), and `--reference` adds the [arch-reference-agent](../arch-reference-agent/README.md) swarm, whose ranked fixes then make up Fix first's agent findings.
 `tnil agent-skill` prints or installs a `SKILL.md` that teaches a coding agent to use `tnil`.
 Designed in the working note [tnil-cli-spec.md](../../hackathon/notes/tnil-cli-spec.md).
 
@@ -26,13 +27,14 @@ From a checkout:
 
 ```sh
 cd apps/depgraph && npm ci          # the engine the pipeline calls
-cd ../arch-agent && npm ci          # optional: rule checks for repositories with a rule registry, and --llm
+cd ../arch-agent && npm ci          # optional: rule checks for repositories with a rule registry, and the LLM stages
 cd ../tnil && npm ci && npm link    # puts tnil on PATH
 ```
 
 `npm link` creates `<npm prefix>/bin/tnil`, a symlink to [bin/tnil.mjs](bin/tnil.mjs), which loads the TypeScript sources through tsx; there is no build step.
 Without linking, run it as `npm run tnil -- <command>` in `apps/tnil`.
-`--lint` additionally needs Python with SSL and the programs of the linters (see the [pipeline's language table](../pipeline/README.md)), `--llm` needs `npm ci` in `apps/arch-agent`, a rule registry (`analysis/rules/<name>.yml` or `registry.yml` in the `.tnil` directory) and a model key (`CHECK24_LLM_API_KEY` for the default model).
+`--lint` additionally needs Python with SSL and the programs of the linters (see the [pipeline's language table](../pipeline/README.md)).
+The LLM stages need `npm ci` in `apps/arch-agent`, a rule registry (`analysis/rules/<name>.yml` or `registry.yml` in the `.tnil` directory) and, for the default provider, `OPENROUTER_API_KEY`; without one of these they are skipped with a warning (an error when the run asked for them explicitly).
 `--reference` also needs `npm ci` in `apps/arch-reference-agent` and the Jev access of its filter phase (`TYPESAFE_API_KEY`).
 
 ## Usage
@@ -43,6 +45,8 @@ tnil check path/to/repo --top 5    # the top five
 tnil check --json --no-preview     # machine-readable, returns at once
 tnil check src/server              # the whole checkout, findings inside src/server only
 tnil check --config ~/cfg/shop     # use that .tnil directory instead of <checkout>/.tnil
+tnil check --no-llm                # static analysis only: no LLM, no key, no network
+tnil check --ai-provider claude-code --reference   # the LLM stages on this machine's Claude Code login
 tnil agent-skill --install         # writes .agents/skills/tnil/SKILL.md
 tnil help check                    # every option
 ```
@@ -67,11 +71,15 @@ Options of `check`:
 | `--json` | off | Print the report as JSON; implies `--no-preview` unless `--preview` is given |
 | `--lint` | off | Run the linters of the detected languages and feed their findings into the ranking |
 | `--lint-findings <file>` | none | Use an existing lint `findings.json` instead of running the aggregator |
-| `--llm` | off | Run arch-agent's reviewers |
-| `--reference` | off | With `--llm`: run the arch-reference-agent swarm after the review; its ranked list (the reviewers' findings merged with the gaps to the reference architecture) feeds Fix first |
-| `--model <provider/id>` | `hackatum/gpt-6-luna` | Model for `--llm` and `--reference` |
-| `--scope <part>` | `server` | Part of the modules file to review with `--llm` and `--reference` |
-| `--budget-usd <n>` | `2` | Cost cap of each LLM stage (the review and the swarm each get it) |
+| `--no-llm` | LLM stages on | Leave out the LLM stages (arch-agent's reviewers and the swarm) |
+| `--reference`, `--no-reference` | off | Run the arch-reference-agent swarm after the review; its ranked list (the reviewers' findings merged with the gaps to the reference architecture) feeds Fix first |
+| `--ai-provider <p>` | `openrouter` | `openrouter` (pi, GPT-6 Luna through OpenRouter) or `claude-code` (the Claude Agent SDK with this machine's Claude Code login); see [LLM stages](#llm-stages) |
+| `--model <provider/id>` | the provider's | Model of every LLM role, e.g. `openrouter-env/openai/gpt-6-luna` or `claude-code/claude-sonnet-5-5` |
+| `--role-model <role>=<provider/id>` | the provider's | Model of one role (repeatable): `reviewer`, `orchestrator`, `mapper`, `reducer`, `assigner`, `finder`, `synthesizer` |
+| `--budget-usd <n>` | `1` (`claude-code`: `10`) | Cost cap of each LLM stage (the review and the swarm each get it); for `claude-code` an API-equivalent estimate |
+| `--max-parallel-subagents <n>` | each stage's own | At most n LLM sessions of a stage at once (the review's default is 6 reviewers, the swarm's 15 mappers and 4 assigners) |
+| `--scope <part>` | `server` | Part of the modules file the LLM stages review |
+| `--llm` | | Kept for one release: asks for the LLM stages, which run by default, so a missing prerequisite becomes an error |
 | `--history-months <n>` | `12` | Git history window; `0` turns history off |
 | `--name <name>` | from the `origin` remote | Name used to find the repository's configuration files |
 | `--config <dir>` | `<checkout>/.tnil` when it exists | [`.tnil` configuration directory](../depgraph/README.md) for every tool; its files win over the ones chosen by `--name` (see below) |
@@ -86,8 +94,44 @@ So a pipe, a redirect, a git hook or a coding agent's shell gets a report that r
 The preview serves only the viewer's HTML, JavaScript and CSS (on `127.0.0.1` unless `--host` says otherwise), without the "Full report" page, and stops on Ctrl-C (exit code 0).
 
 **Configuration.** One `.tnil` directory applies to every tool of the run: `--config <dir>`, else `<checkout>/.tnil` when it exists, none with `--no-config`.
-Its `config.yml` sets the knobs of the lint aggregator, depgraph and arch-agent, and per kind its `ignore.yml`, `modules.yml`, `rules.yml`, `features.yml` and `registry.yml` win over this repository's file chosen by name (`analysis/ignore/<name>.yml`, `apps/depgraph/{modules,rules,features}/<name>.yml`, `analysis/rules/<name>.yml`); so `--llm` also works with a `registry.yml` in the directory.
+Its `config.yml` sets the knobs of the lint aggregator, depgraph and arch-agent and how tnil runs its LLM stages (`llm:`, below), and per kind its `ignore.yml`, `modules.yml`, `rules.yml`, `features.yml` and `registry.yml` win over this repository's file chosen by name (`analysis/ignore/<name>.yml`, `apps/depgraph/{modules,rules,features}/<name>.yml`, `analysis/rules/<name>.yml`); so the LLM stages also work with a `registry.yml` in the directory.
 The group loader does not run. The [pipeline README](../pipeline/README.md) has the table; `coverage.md` in the working directory lists the files a run used.
+
+### LLM stages
+
+How tnil runs its LLM stages comes from, key by key, the first of: a flag of `tnil check`, the `llm:` section of the repository's `.tnil/config.yml`, the `llm:` section of your own `${XDG_CONFIG_HOME:-~/.config}/tnil/config.yml` (only `version` and `llm:` there), the built-in default.
+An unknown key or a wrong type in either file is an error (exit 2).
+
+```yaml
+llm:
+  enabled: true                 # false: like --no-llm
+  reference: false              # true: like --reference
+  provider: openrouter          # or claude-code (--ai-provider)
+  model: openrouter-env/openai/gpt-6-luna   # every role (--model)
+  models:                       # one role (--role-model); reviewer, orchestrator, mapper, reducer, assigner, finder, synthesizer
+    synthesizer: openrouter-env/openai/gpt-6-sol
+  budgetUsd: 1                  # per LLM stage (--budget-usd)
+  maxParallelSubagents: 4       # (--max-parallel-subagents)
+```
+
+A model belongs to the provider its id names (`claude-code/...` is claude-code, anything else runs on pi); a configured model of another provider than the one in use is left out with a note.
+The progress output names the provider, the models and the budget in use, and the JSON report's `options.aiProvider` says which provider ran (`null` when no LLM stage ran).
+
+| Provider | Models | Budget per stage | Needs |
+| --- | --- | --- | --- |
+| `openrouter` (default) | every role `openrouter-env/openai/gpt-6-luna` | $1 | `OPENROUTER_API_KEY` |
+| `claude-code` | reviewers, mappers, finder, orchestrator, assigners `claude-haiku-5-5`; reducer `claude-sonnet-5-5`; synthesizer `claude-opus-5-5` | $10, an API-equivalent estimate | a Claude Code login on this machine (`claude auth login`) |
+
+**OpenRouter.** OpenRouter reserves each request's worst-case cost (its input plus the 128k output tokens it may return) from the key's in-flight budget. A `402 in_flight_budget_exhausted` is retried after its `Retry-After`, and before the run tnil reads the key's remaining limit: it warns when the stage budget is above it and lowers the number of parallel sessions so that their worst-case holds fit in half of it ([arch-agent](../arch-agent/README.md#openrouter-default)).
+
+**claude-code.** The stages run on the Claude Agent SDK with the Claude Code login of this machine; tnil never reads or stores a Claude credential.
+If you are signed in with a Claude plan, the run draws from your plan's usage limits; this is meant for your own use on your own machine.
+If you run tnil for other people, as a service or in shared CI, use an Anthropic API key (`ANTHROPIC_API_KEY`) instead: Anthropic does not allow products to offer claude.ai login without its approval.
+The sessions are isolated from your Claude Code setup (no built-in tools, settings files, CLAUDE.md or memory; only tnil's own tools), model ids are full (`claude-haiku-5-5`, never an alias or Fable) and no fallback model is set.
+Cost is the SDK's API-equivalent estimate: on a plan it weighs usage rather than bills it, and the stage budget caps it like a bill.
+When the next calls would bill paid extra usage (usage credits), tnil pauses every Claude session and asks on the terminal whether to continue; with no terminal the answer is no, and the run ends with a partial report, as after a budget stop. A plan limit reached with no extra usage stops the run the same way, without waiting for the reset.
+
+**A repository's `.tnil` and claude-code.** A repository's file alone must not put a run on your Claude plan: when only the repository's `llm:` selects claude-code, tnil asks once per repository on the terminal and remembers a yes (in `${XDG_CONFIG_HOME:-~/.config}/tnil/trusted-repositories.json`). With no terminal, or after a no, the run leaves out the repository's claude-code choice and uses the rest of its `llm:`. No question is asked when your own config or a flag selects claude-code too.
 
 **Score.** A finding's score is depgraph's `activity x badness`, two percentiles within the repository, unchanged; the rank is its position in depgraph's Fix-first list, the same number the viewer's `#lens=arch&fix=<rank>` link opens.
 0.5 needs both percentiles at about 0.71, roughly the top 30% of the repository on both axes.
@@ -99,8 +143,8 @@ The JSON report has no timestamps, timings or temporary paths, so two runs on th
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The analysis ran, also when no finding reaches the threshold and after Ctrl-C ended the preview |
-| 1 | The analysis or the preview failed: a tool crashed or is not installed, an explicit port is taken, `--llm` could not run |
-| 2 | Usage error: unknown command or option, invalid value, conflicting options, directory not found or not in a git checkout, `--llm` without a registry or key, `--reference` without `--llm` |
+| 1 | The analysis or the preview failed: a tool crashed or is not installed, an explicit port is taken, LLM stages asked for explicitly could not run |
+| 2 | Usage error: unknown command or option, invalid value, conflicting options (`--reference` with `--no-llm`, a model of another provider than `--ai-provider`), directory not found or not in a git checkout, a bad `.tnil` or user config, LLM stages asked for explicitly without a registry or key |
 | 130 | Interrupted with Ctrl-C while the analysis was running (143 for SIGTERM) |
 
 `check` never fails because of findings: the score is relative to the repository, so every repository of some size has findings above 0.5.
@@ -111,13 +155,14 @@ The JSON report has no timestamps, timings or temporary paths, so two runs on th
 tnil check ─> src/cli.ts (dispatch, help, version)
            ─> src/commands/check.ts (options, preview decision, signals, exit codes)
                 ├─ runAnalysis   src/analysis/pipeline.ts   apps/pipeline/analyze.py: profile ─> lint (--lint) ─> depgraph
-                │                                           ─> arch-agent (rule checks; reviewers with --llm)
+                │                                           ─> arch-agent (rule checks; reviewers unless --no-llm)
                 │                                           ─> arch-reference-agent (--reference) ─> depgraph again
                 ├─ select        src/analysis/recommend.ts  FixItem ─> Recommendation, ids, actions, threshold, scope
                 ├─ startPreview  src/preview.ts             static node:http server over depgraph's viewer
                 └─ buildReport, renderText / renderJson     src/analysis/render.ts
 ```
 
+- `src/analysis/settings.ts` resolves the LLM settings (flags, the repository's and the user's `llm:`, defaults) and keeps the per-repository confirmation for claude-code; `runAnalysis` passes each role's model, the budget and the cap to the pipeline, and answers the stages' question about paid extra usage (a file in `<--out>/ask/`) on the terminal.
 - `src/contract.ts` holds the shared types (`Analysis`, `Recommendation`, `CheckReport`, `Io`) and `TnilError`, an error carrying its exit code.
 - tnil maps its options onto the pipeline's (`pipelineArgs`) and reads its `manifest.json` (stages, gaps, output paths); the pipeline writes into `<--out>/pipeline/`, and `coverage.md` there lists everything the run did not analyse.
 - `check` gets its collaborators through `CheckDeps`; only `src/cli.ts` imports the analysis and preview modules, lazily, so `help` and `--version` load none of them.
@@ -132,5 +177,5 @@ npm run typecheck
 npm test
 ```
 
-Tests use `node:test`. `tests/check.test.ts` drives `check` with fake `CheckDeps` (the preview decision for every flag, `CI` and terminal combination, option validation, ordering, signals); `tests/cli.test.ts` covers dispatch, help and version.
+Tests use `node:test`. `tests/settings.test.ts` covers the LLM settings (precedence, roles per provider, the claude-code confirmation); `tests/check.test.ts` drives `check` with fake `CheckDeps` (the preview decision for every flag, `CI` and terminal combination, option validation, ordering, signals); `tests/cli.test.ts` covers dispatch, help and version.
 `tests/e2e.test.ts` spawns `bin/tnil.mjs` on a temporary git repository: two JSON runs must print identical bytes, and a `--preview --port 0` run must serve the page and exit 0 on SIGINT. It is skipped when `apps/depgraph/node_modules` is missing.

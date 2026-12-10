@@ -13,7 +13,7 @@ The default run is deterministic: no LLM, no key, no network, and two runs on th
 
 - **Fix first:** one ranked list over every analysis (hotspots, rule violations, dependency cycles, change coupling, architecture drift and, when enabled, the AI reviewers' findings), each scored 0 to 1 within the repository, with the file, the line and one concrete action.
 - **The dependency graph:** the modules and how they connect, coloured by priority, churn, findings or blast radius, so someone new sees the main parts of a codebase within minutes.
-- **Architecture, current vs reference:** with `--llm --reference`, a swarm of agents designs the architecture the code should have; the Reference page draws today's and the target architecture as two layered diagrams in the same units, with the gaps between them.
+- **Architecture, current vs reference:** with `--reference`, a swarm of agents designs the architecture the code should have; the Reference page draws today's and the target architecture as two layered diagrams in the same units, with the gaps between them.
 - **The animated replay:** every step of an analysis run, played back on the module graph: files lighting up as tools scan them, rule violations flashing, reviewers moving through the code, with the tokens, cost and time of each component.
 
 ![The pipeline replay of a full Artemis run: the module graph with reviewers at work, the Fix first list, and per-component counters and timelines](docs/images/replay-artemis.jpg)
@@ -27,7 +27,7 @@ Needs Node.js with npm and Python 3.9 or newer.
 ```sh
 git clone https://github.com/tolgaerdonmez/hackatum26.git && cd hackatum26
 (cd apps/depgraph && npm ci)              # the engine
-(cd apps/arch-agent && npm ci)            # optional: rule checks and --llm
+(cd apps/arch-agent && npm ci)            # optional: rule checks and the AI reviewers
 (cd apps/tnil && npm ci && npm link)      # puts tnil on PATH
 tnil check path/to/repo                   # the top finding, then the graph view until Ctrl-C
 ```
@@ -51,7 +51,9 @@ More of `tnil`:
 tnil check path/to/repo --top 5           # the top five
 tnil check --json --no-preview            # machine-readable, returns at once
 tnil check --lint                         # add the linters of the detected languages
-tnil check --llm --reference              # add the AI reviewers and the reference architecture (needs a model key)
+tnil check --reference                    # add the reference architecture to the AI reviewers (on by default; need OPENROUTER_API_KEY)
+tnil check --ai-provider claude-code      # run the AI stages on this machine's Claude Code login instead
+tnil check --no-llm                       # static analysis only: no LLM, no key, no network
 tnil agent-skill --install                # teach a coding agent to use tnil
 ```
 
@@ -65,7 +67,7 @@ Every option, exit code and configuration file is in the [tnil README](apps/tnil
 
 ## How it works
 
-Deterministic analysis produces the evidence; AI is used only where it cannot do the job, and only when asked for.
+Deterministic analysis produces the evidence; AI is used only where it cannot do the job: arch-agent's reviewers run by default when a model key and a rule registry are there, and `--no-llm` leaves them out.
 
 ```mermaid
 flowchart LR
@@ -73,7 +75,7 @@ flowchart LR
   P --> L["lint aggregator<br/>(--lint)"]
   P --> D["depgraph<br/>graph, metrics, rules, history"]
   L --> D
-  D --> A["arch-agent<br/>rule checks; reviewers (--llm)"]
+  D --> A["arch-agent<br/>rule checks; reviewers"]
   A --> X["arch-reference-agent<br/>(--reference)"]
   A --> F["depgraph Fix first<br/>one ranked list"]
   X --> F
@@ -86,7 +88,7 @@ flowchart LR
 | 1 | [pipeline](apps/pipeline/README.md) | Runs everything below with one command: detects the languages, picks the linters and the repository's configuration, and lists what it did not analyse |
 | 2 | [lint aggregator](apps/lint-aggregator/README.md) | Runs existing linters (ESLint, PMD, Checkstyle, ruff, lizard and more) and merges their findings into one file (`--lint`) |
 | 3 | [depgraph](apps/depgraph/README.md) | Builds the file-level dependency graph, feature groups, architecture metrics, git history (churn, hotspots, change coupling), declared rules and drift, ranks **Fix first** and writes the offline graph viewer |
-| 4 | [arch-agent](apps/arch-agent/README.md) | Checks the repository's architecture rules deterministically; with `--llm`, reviewers start from a dossier of depgraph's signals and confirm or reject each candidate with the lines that show it |
+| 4 | [arch-agent](apps/arch-agent/README.md) | Checks the repository's architecture rules deterministically; unless `--no-llm`, reviewers start from a dossier of depgraph's signals and confirm or reject each candidate with the lines that show it |
 | 5 | [arch-reference-agent](apps/arch-reference-agent/README.md) | With `--reference`: a swarm reads the code module by module, designs the reference architecture, and merges its gaps with arch-agent's findings into Fix first |
 | 6 | [tnil](apps/tnil/README.md) | The command: runs the pipeline, prints the head of Fix first and serves the graph view |
 | – | [pipeline replay](apps/pipeline-replay/README.md) | Traces every step of a run into one event log and replays it as an animation |

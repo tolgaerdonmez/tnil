@@ -34,7 +34,8 @@ analyze  analysis/rules/<repo>.yml ─> checkRule for every dependency / content
          --interface tools: the earlier reviewer (prompts/reviewer.md) with 17 analysis tools and a coverage target
 
 eval     findings.json of one or more runs + analysis/goldens/<repo>/ ─> eval-<runs>.json
-every LLM and tool call ─> src/tracing-extension.ts ─> OpenInference spans ─> Phoenix (http://localhost:6006)
+every LLM and tool call ─> src/recorder.ts (pi sessions through src/tracing-extension.ts, Claude sessions through
+                           src/backends/claude.ts) ─> OpenInference spans ─> Phoenix (http://localhost:6006)
 ```
 
 - **Scope**: every tool hides what `analysis/ignore/<repo>.yml` ignores (generated code, docs, exercise templates, migrations, translations, ...) and what its `agent` section hides from agents: by default test code, plus content the file lists (for Artemis the problem-statement assets). The `rule_sources` globs (for Artemis the ArchUnit architecture tests) stay readable so the `rules` step can read the rules they state. depgraph's graph is used without the hidden files and every edge touching them.
@@ -46,7 +47,7 @@ every LLM and tool call ─> src/tracing-extension.ts ─> OpenInference spans �
 - **Cost and budget**: every assistant message's token usage and pi's catalog cost go into the LLM span, `cost.json` (per call, per agent, reviewers together) and the run summary. When `--budget-usd` or `--budget-tokens` is reached, running sessions are aborted, further tool calls are blocked, waiting units are skipped and the report is written with what was recorded. Phoenix's trace total equals `cost.json` (LLM spans report prompt tokens as input + cache reads + cache writes; roll-ups on agent and run spans use `arch.*` names).
 - **Jev compaction** (`--compact-at N`): every session the agent starts (the rule deriver and each reviewer) compacts its context once it passes N tokens, keeping the newest `--keep-recent` tokens untouched.
   The compaction runs through [fast-jev-compaction-pi](https://github.com/zaycruz/fast-jev-compaction-pi), pinned in `package.json` and reviewed before it was added. TypeSafe's Jev decides which old tool calls and results to drop or truncate, and everything kept stays verbatim. Settings are in `.pi/fast-jev-compaction.json`.
-  It needs `TYPESAFE_API_KEY` in the environment. When the key is missing, or Jev declines or fails, pi's built-in summary runs on the session's own model, so every model call stays on the CHECK24 endpoint.
+  It needs `TYPESAFE_API_KEY` in the environment. When the key is missing, or Jev declines or fails, pi's built-in summary runs on the session's own model, so every model call stays on the session's provider.
   Each compaction goes into `cost.json` (`compactions`: engine, tokens before and after, Jev's keep/drop counts) and `run.json`. Jev's tokens are priced at its catalogue price ($0.042 per 1M input).
   Evidence ids stay valid after a compaction, because the evidence registry lives in the run state, not in the model's context.
   Measured on the three golden modules (2026-11-28), compacting at 40,000 tokens:
@@ -111,7 +112,7 @@ The reviewers do not start from an empty context. depgraph combines its metrics 
 - **Beyond the metrics**: a finding recorded with `record_finding` gets origin `agent-discovered` only when no cited file reaches the threshold of any signal and the finding does not land on a recorded rule violation. A finding in a candidate's file counts as a confirmed verdict on that candidate; one in a file a signal names below the dossier's cut stays origin `review` with `pointed_by: signal`; one that lands on a recorded rule violation gets `pointed_by: rule-check`. Each carries `static_gap`: what a deterministic check would have to look at to catch it.
 - **Output**: `dossiers.md` (what each reviewer started from; also written with `--no-review`), `verdicts.json` (every candidate with its verdict, and per signal how many candidates were confirmed and rejected: the measured precision of a signal) and the "Candidates and verdicts" section of `findings.md`. `depgraph --agent-findings` shows a verdict with its candidate and signals.
 
-Measured on the three golden modules of Artemis (quiz, lecture, plagiarism; `hackatum/gpt-6-luna`, concurrency 4, 2026-11-28), three runs each on the same build ([metrics study](../../hackathon/research/2026-11-28-metrics-study.md)):
+Measured on the three golden modules of Artemis (quiz, lecture, plagiarism; GPT-6 Luna, concurrency 4, 2026-11-28), three runs each on the same build ([metrics study](../../hackathon/research/2026-11-28-metrics-study.md)):
 
 | Per run | `--interface tools` | `--interface dossier` |
 | --- | --- | --- |
@@ -163,7 +164,7 @@ so reading the files a module is built around (its central services, APIs, entit
 
 ## Setup
 
-Needs Node.js with npm, [uv](https://docs.astral.sh/uv/) for Phoenix (nothing is installed globally; without a running Phoenix the run still writes all its files and only loses the trace) and the CHECK24 key through cylinder (below). Other pi providers work with the user's pi credentials in `~/.pi/agent/auth.json`, read in place and never copied. Any Anthropic-compatible endpoint works as provider `anthropic-env` (models `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, priced like the CHECK24 catalogue) when `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`) are set, e.g. `--model anthropic-env/claude-opus-5-5`.
+Needs Node.js with npm, [uv](https://docs.astral.sh/uv/) for Phoenix (nothing is installed globally; without a running Phoenix the run still writes all its files and only loses the trace) and a model: `OPENROUTER_API_KEY` for the default (below), or a Claude Code login for `claude-code/<model>`. Other pi providers work with the user's pi credentials in `~/.pi/agent/auth.json`, read in place and never copied. Any Anthropic-compatible endpoint works as provider `anthropic-env` (models `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, with estimated prices) when `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`) are set, e.g. `--model anthropic-env/claude-opus-5-5`.
 
 ```sh
 cd apps/arch-agent
@@ -171,22 +172,28 @@ npm ci
 scripts/phoenix.sh start                # http://localhost:6006, keeps running in the background
 ```
 
-### CHECK24 hackaTUM LLM endpoint (default)
-
-`src/providers.ts` adds the [CHECK24 hackaTUM endpoint](https://hackatum.check24.de/llm) (OpenAI and Anthropic pass-through, one key per team, a daily spending cap per team) as two pi providers: `hackatum` (OpenAI Responses API: `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-5.6-luna`) and `hackatum-anthropic` (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`), priced from the endpoint's catalogue. The default model is `hackatum/gpt-6-luna`.
-The key is read from `CHECK24_LLM_API_KEY` at request time and never written anywhere. It comes from the repository's [cylinder store](../../.cylinder/README.md): with the `hackatum26-llm` profile set up as described there, start a grant and run the agent under it, which hands the key to the agent's process only:
-
-```sh
-G=$(cy grant arch-agent-run --profile hackatum26-llm --max-ttl 8h --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["grant"])')
-cy run --grant "$G" --end-on-exit -- npm run arch-agent -- analyze --graph ../depgraph/out/artemis --lint /tmp/lintagg-artemis/findings.json
-```
-
 The app keeps pi's agent directory in `.pi-agent/` (git-ignored, set through `PI_CODING_AGENT_DIR`), so the user's global pi packages, extensions and settings do not load into the agent.
 
 `scripts/phoenix.sh start|stop|status|logs` runs Phoenix with `uvx` as a background process that survives the shell; `PHOENIX_DIR` sets its data directory (default `~/.local/share/arch-agent-phoenix`), `PHOENIX_PORT` the port (default 6006).
-### OpenRouter
 
-For repositories whose code must not go to the CHECK24 endpoint, `openrouter-env` (`src/providers.ts`) sends every request to [OpenRouter](https://openrouter.ai) instead: it is registered when `OPENROUTER_API_KEY` is set, and the cylinder profile `hackatum26-openrouter` provides it the same way as the CHECK24 key. Models: `openrouter-env/openai/gpt-6-luna` (the default model's equivalent, $0.10 / $0.50 per 1M tokens), `openrouter-env/anthropic/claude-haiku-5.5` and `openrouter-env/openai/gpt-6-sol`, priced from OpenRouter's model list. Pass `--model` on every command: the default stays `hackatum/gpt-6-luna`. Compaction is off by default, and its fallback runs on the session's model, so nothing else leaves for another endpoint.
+### OpenRouter (default)
+
+`openrouter-env` (`src/providers.ts`) sends every request to [OpenRouter](https://openrouter.ai): it is registered when `OPENROUTER_API_KEY` is set, which is read at request time and never written anywhere (the repository owner's cylinder profile `hackatum26-openrouter` provides it; see the [cylinder store](../../.cylinder/README.md)). The default model of every command is `openrouter-env/openai/gpt-6-luna` ($0.10 / $0.50 per 1M tokens); `openrouter-env/anthropic/claude-haiku-5.5` and `openrouter-env/openai/gpt-6-sol` are there too, priced from OpenRouter's model list. Compaction is off by default, and its fallback runs on the session's model, so nothing else leaves for another endpoint.
+
+OpenRouter reserves each request's worst-case cost up front (the input plus the `max_tokens` pi sends, 128k) from the key's in-flight budget, a fraction of its remaining credit ([limits](https://openrouter.ai/docs/api/reference/limits.md)). So on a low-limit key parallel requests get `402 in_flight_budget_exhausted`, which no SDK retries. `src/openrouter.ts` handles both sides:
+
+- A 402 `in_flight_budget_exhausted` from openrouter.ai is retried after its `Retry-After` (default 5 s, at most 60 s), up to 5 times; every other response passes through.
+- Before the reviewers (and the swarm's mappers and assigners) start, `GET /api/v1/key` reads what is left on the key. A stage budget above it is a warning, and the number of parallel sessions drops to what half of it holds at the worst case (100k tokens of context plus 128k of output per request): Sol on a key with $2 left runs one session at a time, Luna 13.
+
+### Claude Agent SDK (`claude-code/<model>`)
+
+A model id `claude-code/<model>` (`claude-code/claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) runs the session on the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) instead of pi, with the Claude Code login of this machine (`claude auth login`); arch-agent never reads or stores a Claude credential. `newSession()` in `src/session.ts` picks the backend from the model; `src/backends/claude.ts` gives the session the same four members as a pi session (`sessionId`, `prompt`, `subscribe`, `dispose`) over one streaming-input `query()`.
+
+- **Tools**: the pi extensions that define the tools (`src/extension.ts`, the swarm's `extension.ts`) run against a shim (`src/backends/tool-bridge.ts`) that collects their tools and `tool_call` hooks; each tool keeps its handler and becomes an in-process MCP tool, its TypeBox parameters converted to Zod. The hooks (the budget block, the swarm's per-role tool check) run before every call.
+- **Isolation**: no Claude Code built-in tool (`tools: []`), only the session's own tools (`allowedTools`, `permissionMode: dontAsk`), no settings files, CLAUDE.md or auto memory, no saved transcript, arch-agent's own system prompt; the app identifies itself (`CLAUDE_AGENT_SDK_CLIENT_APP=tnil`). Model ids must be full: aliases (`haiku`, `best`, `default`) and Fable are refused, and no fallback model is set, so a run never bills a model it did not name. Thinking levels map to the SDK's `effort`; a session gets at most 40 turns per prompt (the swarm: 15 for its light roles, 30 for reducer and synthesizer) and the stage budget left as `maxBudgetUsd`.
+- **Cost**: the SDK's result carries running totals per model (`modelUsage`, cumulative across the turns of a streaming-input session); each turn's increase is one LLM call in `cost.json`, priced at the SDK's API-equivalent estimate and labelled `costBasis: "api-equivalent estimate"`. On a Claude plan that is a weight, not a bill; `--budget-usd` caps it like one. Spans, the pipeline trace and the replay are the same as for pi sessions: both backends feed `src/recorder.ts`.
+- **Plan limits** (`src/backends/usage-gate.ts`): when a rate-limit event says that the next calls would bill paid extra usage (usage credits), every Claude session of the process pauses: no new one starts, the running ones are interrupted, and the user is asked once whether to continue. Yes resumes the interrupted sessions where they stopped; no ends the run like a budget stop, with a partial report. Under tnil the question goes to tnil's terminal through files in `TNIL_ASK_DIR` (the answer holds for the rest of the tnil run); run directly, it is asked on this process's terminal; with neither the answer is no. A plan limit reached with no extra usage allowed stops the run the same way, without waiting for the reset. There is no usage-percentage threshold. The console prints which login the SDK uses (for example "Claude plan (max)"), never the account's email, and warns when `ANTHROPIC_API_KEY` is set, since Claude Code then bills that key.
+- **Terms**: on a Claude plan the run draws from that plan's usage limits; this is meant for your own use on your own machine. For a service or shared CI use an Anthropic API key (`ANTHROPIC_API_KEY`): Anthropic does not allow products to offer claude.ai login without its approval.
 
 ## Usage
 
@@ -197,7 +204,7 @@ ARTEMIS=/path/to/artemis   # the Artemis checkout listed in .references, see REF
 cd apps/lint-aggregator && PYTHONPATH=src python3 -m lintagg scan "$ARTEMIS" --rulesets baseline,repo --out /tmp/lintagg-artemis
 cd ../depgraph && npm run depgraph -- "$ARTEMIS" --findings /tmp/lintagg-artemis/findings.json --out out/artemis
 cd ../arch-agent
-npm run arch-agent -- rules --graph ../depgraph/out/artemis --scope server --write          # under cy run, see above
+npm run arch-agent -- rules --graph ../depgraph/out/artemis --scope server --write          # needs OPENROUTER_API_KEY, see above
 npm run arch-agent -- analyze --graph ../depgraph/out/artemis --lint /tmp/lintagg-artemis/findings.json
 npm run arch-agent -- analyze --graph ../depgraph/out/artemis --no-review                    # rule checks only, no LLM
 npm run arch-agent -- eval --run out/artemis/<run 1> --run out/artemis/<run 2>
@@ -213,11 +220,12 @@ npm run arch-agent -- eval --run out/artemis/<run 1> --run out/artemis/<run 2>
 | `--candidates <n>`, `--pairs <n>`, `--free-reads <n>` | Dossier: most file candidates per unit (default 6), most module-pair candidates per module (default 3), files a reviewer may read beyond its candidates (default 6) |
 | `--scope <part>`, `--modules <a,b>` | Part to analyse (`server` or `client`, default `server`) and optionally only some modules |
 | `--coverage <x>`, `--unit-lines <n>`, `--concurrency <n>` | Weighted coverage target per unit of the tools interface (default 0.4), largest unit before a module is split (default 12,000 lines), reviewers at a time (default 6) |
+| `--max-parallel-subagents <n>` | A cap below `--concurrency` on the sessions running at once (default none; tnil's `--max-parallel-subagents`) |
 | `--no-review` | `analyze` without reviewers: the deterministic rule checks and the dossiers (`dossiers.md`) only |
 | `--compact-at <n>`, `--keep-recent <n>` | Compact a session's context with Jev once it passes n tokens (default 0, off), keeping the newest n tokens (default 12,000) |
 | `--write` | `rules`: also store the registry as `analysis/rules/<repo>.yml` (or the `--registry` / `.tnil/registry.yml` file that `analyze` reads) |
-| `--model <provider/id>`, `--thinking <level>` | Model (default `hackatum/gpt-6-luna`) and thinking level (default `high` for `rules`, `medium` for reviewers) |
-| `--budget-usd <n>`, `--budget-tokens <n>` | Stop when the run's LLM cost or tokens reach the cap (defaults 2 and 40,000,000) |
+| `--model <provider/id>`, `--thinking <level>` | Model (default `openrouter-env/openai/gpt-6-luna`; `claude-code/<model>` runs on the Claude Agent SDK) and thinking level (default `high` for `rules`, `medium` for reviewers) |
+| `--budget-usd <n>`, `--budget-tokens <n>` | Stop when the run's LLM cost or tokens reach the cap (defaults 1 and 40,000,000; for `claude-code` the cost is the SDK's API-equivalent estimate) |
 | `--out <dir>`, `--run-id <id>` | Output directory (default `out/<repo>/<run id>/`, git-ignored) |
 | `--run <dir>` (repeatable), `--goldens <dir>` | `eval`: runs to score and the golden directory (default `analysis/goldens/<repo>`) |
 | `--phoenix <url>` | Phoenix collector (default `http://localhost:6006`) |
@@ -226,7 +234,7 @@ The console prints the Phoenix trace id; open Phoenix, project `arch-agent`, to 
 
 ## Pipeline trace
 
-With `PIPELINE_TRACE_FILE` set, a run also appends its steps to that JSONL event log (the [pipeline trace](../pipeline-replay/README.md#event-log); `src/pipeline-trace.ts`): the run, the deterministic phases (rule checks with every rule and up to 3,000 violations, unit plan, dossiers with their candidates, report), the review phase, and from `src/tracing-extension.ts` every agent session, model call (tokens and cost), tool call (with the file or candidate it is about) and every verdict and finding a reviewer records.
+With `PIPELINE_TRACE_FILE` set, a run also appends its steps to that JSONL event log (the [pipeline trace](../pipeline-replay/README.md#event-log); `src/pipeline-trace.ts`): the run, the deterministic phases (rule checks with every rule and up to 3,000 violations, unit plan, dossiers with their candidates, report), the review phase, and from `src/recorder.ts` (for both session backends) every agent session, model call (tokens and cost), tool call (with the file or candidate it is about) and every verdict and finding a reviewer records.
 Each event of a span carries that span's OpenTelemetry span id, and the phases are Phoenix spans too. With `PIPELINE_TRACE_ID` and `PIPELINE_PARENT_SPAN_ID` (set by [`analyze.py --trace`](../pipeline/README.md)) the run's root span is a child of the pipeline's span, so Phoenix shows the whole pipeline as one trace. `PIPELINE_TRACE=0` turns the event log off; the Phoenix spans are written either way.
 
 ## .tnil configuration
@@ -245,7 +253,7 @@ arch-agent reads, through depgraph's `src/config.ts` (`findConfigDir`, `resolveF
 ```yaml
 # .tnil/config.yml (other sections belong to depgraph and the lint aggregator)
 version: 1
-agent: { scope: server, candidates: 6, pairs: 3, freeReads: 6, budgetUsd: 2 }
+agent: { scope: server, candidates: 6, pairs: 3, freeReads: 6, budgetUsd: 1 }
 ```
 
 Precedence, per file and per option: an explicit flag (`--ignore`, `--registry`, `--scope`, ...) > `--config <dir>` > `<repo>/.tnil/` > today's default. Files are never merged.
@@ -264,4 +272,5 @@ Without a `.tnil/` directory nothing changes.
 - The dossier interface needs `signals.json` in the depgraph output (written by every build since 2026-11-28) and declared modules with layers; a repository without a modules file gets no fat-controller candidates. It was measured on three modules of one repository; the default of 6 candidates per unit was chosen on those modules (6, 8 and 10 point at the same 16 of 19 golden items before any model call, 4 at 13).
 - A finding in a file that is a candidate of another unit is not linked to that candidate; it is recorded as outside the candidates (`pointed_by: signal`).
 - The module root in a dossier's first line is the first eight path segments of the unit's files, which for Artemis is the parent of all modules.
-- Cost is pi's catalog price for the model (for the CHECK24 endpoint: its listed input and output prices, with estimated cache prices), not the provider's bill.
+- Cost is pi's catalog price for the model (for `openrouter-env`: OpenRouter's listed prices; for `anthropic-env`: estimates), not the provider's bill; for `claude-code` it is the Claude Agent SDK's API-equivalent estimate.
+- The Claude backend was tested with a fake SDK (`tests/claude.test.ts`), not against a live Claude login: the exact rate-limit events when a plan runs out, and whether separate weekly Opus or Sonnet limits apply, are unverified.

@@ -10,6 +10,7 @@
  */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 import { TnilError, type Io } from './contract.ts';
 import { CHECK_USAGE, USAGE, usage } from './commands/help.ts';
 
@@ -18,8 +19,18 @@ export function version(): string {
     return pkg.version;
 }
 
+/** A yes/no question on the terminal (stdin and stderr): y or yes is yes, anything else no. */
+function terminalConfirm(question: string): Promise<boolean> {
+    return new Promise((resolve) => {
+        const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+        rl.question(`${question} [y/N] `, (a) => { rl.close(); resolve(/^y(es)?$/i.test(a.trim())); });
+    });
+}
+
 function processIo(): Io {
-    return { stdout: process.stdout, stderr: process.stderr, env: process.env, cwd: process.cwd() };
+    const io: Io = { stdout: process.stdout, stderr: process.stderr, env: process.env, cwd: process.cwd() };
+    if (process.stdin.isTTY && process.stderr.isTTY) io.confirm = terminalConfirm;
+    return io;
 }
 
 export async function main(argv: string[], io: Io = processIo()): Promise<number> {

@@ -18,7 +18,8 @@ import { Analysis } from '../../arch-agent/src/analysis.ts';
 import { defaultRegistryPath, loadRegistry } from '../../arch-agent/src/registry.ts';
 import { costSummary } from '../../arch-agent/src/report.ts';
 import { checkBudget, setRun } from '../../arch-agent/src/run-state.ts';
-import { modelRuntime, newSession } from '../../arch-agent/src/session.ts';
+import { DEFAULT_MODEL, modelRuntime, newSession } from '../../arch-agent/src/session.ts';
+import { openRouterConcurrency } from '../../arch-agent/src/openrouter.ts';
 import { initTracing } from '../../arch-agent/src/tracing.ts';
 import { closeTrace, emit, pipelineParent, rootContext, setTraceComponent, setTraceRunId, spanId } from '../../arch-agent/src/pipeline-trace.ts';
 import arcRefExtension from './extension.ts';
@@ -44,18 +45,20 @@ const { values: args } = parseArgs({
         graph: { type: 'string' }, repo: { type: 'string' }, ignore: { type: 'string' }, registry: { type: 'string' },
         scope: { type: 'string', default: 'server' }, out: { type: 'string' }, 'arch-run': { type: 'string' }, goldens: { type: 'string' }, truth: { type: 'string' }, matches: { type: 'string' },
         'max-groups': { type: 'string', default: '15' }, reads: { type: 'string', default: '20' }, searches: { type: 'string', default: '12' },
-        concurrency: { type: 'string', default: '15' }, 'keep-min': { type: 'string', default: '0.5' }, 'jev-concurrency': { type: 'string', default: '8' },
-        model: { type: 'string', default: 'hackatum/gpt-6-luna' }, 'map-model': { type: 'string' }, 'reduce-model': { type: 'string' }, 'compare-model': { type: 'string' }, 'assign-model': { type: 'string' }, 'findings-model': { type: 'string' }, 'synthesis-model': { type: 'string' },
+        concurrency: { type: 'string', default: '15' }, 'max-parallel-subagents': { type: 'string' }, 'keep-min': { type: 'string', default: '0.5' }, 'jev-concurrency': { type: 'string', default: '8' },
+        model: { type: 'string', default: DEFAULT_MODEL }, 'orchestrator-model': { type: 'string' }, 'map-model': { type: 'string' }, 'reduce-model': { type: 'string' }, 'compare-model': { type: 'string' }, 'assign-model': { type: 'string' }, 'findings-model': { type: 'string' }, 'synthesis-model': { type: 'string' },
         phases: { type: 'string' }, 'from-run': { type: 'string' }, 'reuse-ranking': { type: 'boolean' },
-        'budget-usd': { type: 'string', default: '5' }, phoenix: { type: 'string', default: env.PHOENIX_COLLECTOR_ENDPOINT ?? 'http://localhost:6006' },
+        'budget-usd': { type: 'string', default: '1' }, phoenix: { type: 'string', default: env.PHOENIX_COLLECTOR_ENDPOINT ?? 'http://localhost:6006' },
         'no-orchestrator': { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
     },
 });
 const USAGE = 'usage: npm run arch-reference -- <run|map|filter|reduce|assign|findings|synthesis|compare|eval|score> --graph <depgraph out dir> --out <run dir> [--arch-run <arch-agent run dir>]\n' +
     '  score --out <run dir> --truth <ground truth.json> --matches <judge matching.json>: dataset scores of reference.json\n' +
     '  --scope PART (server) --max-groups N (15) --reads N (20, scaled per group) --searches N (12) --concurrency N (15)\n' +
-    '  --keep-min P (0.5) --jev-concurrency N (8) --model P/ID (hackatum/gpt-6-luna) --map-model/--reduce-model/--compare-model\n' +
-    '  --budget-usd N (5, for all phases of the run directory together) --no-orchestrator (dispatch the deterministic partition)\n' +
+    '  --max-parallel-subagents N (no cap: at most N sessions at once, mappers and assigners alike)\n' +
+    '  --keep-min P (0.5) --jev-concurrency N (8) --model P/ID (openrouter-env/openai/gpt-6-luna; claude-code/<model> for the Claude Agent SDK)\n' +
+    '  --orchestrator-model (default --map-model) --map-model --reduce-model --assign-model --findings-model --synthesis-model --compare-model\n' +
+    '  --budget-usd N (1, for all phases of the run directory together) --no-orchestrator (dispatch the deterministic partition)\n' +
     '  --registry FILE (analysis/rules/<repo>.yml) --goldens DIR (analysis/goldens/<repo>) --phoenix URL';
 const PHASES = ['map', 'filter', 'reduce', 'assign', 'findings', 'synthesis'];
 if (args.help || ![...PHASES, 'run', 'eval', 'score'].includes(command)) { console.log(USAGE); process.exit(args.help ? 0 : 2); }
@@ -139,9 +142,14 @@ async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Recor
     if (status !== 'finished') { process.exitCode = 1; throw new Error(name + ' ' + status); }
 }
 
+/** Claude sessions only: most model round trips per prompt, by role (light roles 15, aggregators 30, readers 40). */
+const MAX_TURNS: Record<string, number> = { orchestrator: 15, assigner: 15, reducer: 30, synthesizer: 30, comparer: 30, mapper: 40, finder: 40 };
+/** --max-parallel-subagents: a cap on the sessions of one pool running at once (mappers, assigners). */
+const maxParallel = args['max-parallel-subagents'] === undefined ? Infinity : Math.floor(num('max-parallel-subagents', 1));
+
 async function session(run: RefRun, role: Role, label: string, modelId: string, thinking: string, system: string, parent: any, st: Partial<ReturnType<typeof newSessionState>> = {}) {
     const { runtime, model } = await modelRuntime(modelId);
-    const s = await newSession({ runtime, model, thinking, systemPrompt: system, tools: ROLE_TOOLS[role], extensions: [arcRefExtension] });
+    const s = await newSession({ runtime, model, thinking, systemPrompt: system, tools: ROLE_TOOLS[role], extensions: [arcRefExtension], maxTurns: MAX_TURNS[role] });
     run.ref.sessions.set(s.sessionId, newSessionState(role, st));
     run.sessions.set(s.sessionId, { agent: label });
     run.parentSpans.set(s.sessionId, parent);
@@ -158,7 +166,8 @@ async function map(run: RefRun, root: any) {
     const notesDir = path.join(outDir, 'notes');
     run.ref.dir = notesDir;
     const modelId = args['map-model'] ?? args.model!;
-    const base = num('reads', 2), searches = num('searches', 0), conc = Math.floor(num('concurrency', 1));
+    const base = num('reads', 2), searches = num('searches', 0);
+    const conc = await openRouterConcurrency([modelId], Math.min(Math.floor(num('concurrency', 1)), maxParallel), { budgetUsd: run.budget.usd });
     const span = stepSpan('map', { attributes: { 'openinference.span.kind': 'CHAIN', 'session.id': run.runId, 'input.value': graph.modules.length + ' modules, ' + n + ' groups' } }, root);
     const locOf = new Map(graph.modules.map((m) => [m.name, m]));
     const groupsInfo: Group[] = [];
@@ -208,7 +217,7 @@ async function map(run: RefRun, root: any) {
     };
     let orchestrator = 'llm';
     if (!args['no-orchestrator']) {
-        const { s } = await session(run, 'orchestrator', 'orchestrator', modelId, 'low', prompt('orchestrator', { repo: analysis.repoName, n }), span);
+        const { s } = await session(run, 'orchestrator', 'orchestrator', args['orchestrator-model'] ?? modelId, 'low', prompt('orchestrator', { repo: analysis.repoName, n }), span);
         run.rootSessionId = s.sessionId;
         const sug = suggested.map((g, k) => '- group ' + (k + 1) + ': ' + g.join(', ') + ' (' + g.reduce((t, m) => t + (locOf.get(m)?.loc ?? 0), 0) + ' LOC)').join('\n');
         await s.prompt(graphText(graph) + '\n\nSuggested partition into ' + n + ' groups:\n' + sug + '\n\nDispatch the ' + n + ' map subagents.');
@@ -323,7 +332,8 @@ async function assign(run: RefRun, root: any) {
         s.dispose();
     };
     const queue = jobs.slice();
-    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => { while (queue.length) await runJob(queue.shift()!); }));
+    const conc = await openRouterConcurrency([modelId], Math.min(4, maxParallel), { budgetUsd: run.budget.usd });
+    await Promise.all(Array.from({ length: Math.min(conc, queue.length) }, async () => { while (queue.length) await runJob(queue.shift()!); }));
     const agent: Assignment[] = [...run.ref.assigned].map(([k, t]) => { const [p, sym] = k.split('#'); return { path: p, ...(sym ? { symbol: sym } : {}), target: t, how: 'agent' as const }; });
     const byAgent = new Set(agent.map((x) => x.path));
     const imports = assignByImports(analysis, open.filter((f) => !byAgent.has(f.path)), [...done, ...agent]);
