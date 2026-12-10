@@ -67,8 +67,19 @@ export function loadNotes(dir: string): NotesFile[] {
 
 export interface FilterResult { before: number; after: number; dropped: number; failed: number; cost: number; calls: number; cached: number; byCategory: Record<string, { before: number; after: number }>; min: number }
 
-/** Asks Jev about every item of every notes file; writes filtered/<group>.json, filtered/dropped.json, filtered/log.md. */
-export async function runFilter(notesDir: string, outDir: string, opts: { min: number; concurrency: number; onCall?: (it: NoteItem, a: JevAnswer | null, ms: number, err?: string) => void }): Promise<FilterResult> {
+/** Asks Jev the two questions about one note state file (jev-axi through npx); tests pass their own. */
+export type AskJev = (stateFile: string) => Promise<JevAnswer>;
+
+const askJevAxi: AskJev = async (sf) => {
+    const { stdout } = await run('npx', ['-y', 'jev-axi', 'ask', '--json', '--questions', JSON.stringify(JEV_QUESTIONS), '--state', sf], { maxBuffer: 1 << 24 });
+    return parseJev(stdout);
+};
+
+/**
+ * Asks Jev about every item of every notes file; writes filtered/<group>.json, filtered/dropped.json, filtered/log.md.
+ * known: answers from before an interruption (--resume), by item id; those items are not asked again.
+ */
+export async function runFilter(notesDir: string, outDir: string, opts: { min: number; concurrency: number; known?: Map<string, JevAnswer>; ask?: AskJev; onCall?: (it: NoteItem, a: JevAnswer | null, ms: number, err?: string) => void }): Promise<FilterResult> {
     const files = loadNotes(notesDir);
     const stateDir = path.join(outDir, 'jev-states');
     mkdirSync(stateDir, { recursive: true });
@@ -77,14 +88,15 @@ export async function runFilter(notesDir: string, outDir: string, opts: { min: n
     const queue = [...jobs];
     const worker = async () => {
         for (let j = queue.shift(); j; j = queue.shift()) {
+            const prior = opts.known?.get(j.it.id);
+            if (prior) { answers.set(j.it.id, prior); continue; }
             const sf = path.join(stateDir, j.it.id + '.json');
             writeFileSync(sf, JSON.stringify(jevState(j.it, j.n.modules), null, 2));
             const t0 = Date.now();
             let a: JevAnswer | null = null, err: string | undefined;
             for (let attempt = 0; attempt < 2 && !a; attempt++) {
                 try {
-                    const { stdout } = await run('npx', ['-y', 'jev-axi', 'ask', '--json', '--questions', JSON.stringify(JEV_QUESTIONS), '--state', sf], { maxBuffer: 1 << 24 });
-                    a = parseJev(stdout);
+                    a = await (opts.ask ?? askJevAxi)(sf);
                 } catch (e) { err = String((e as Error).message).slice(0, 300); }
             }
             answers.set(j.it.id, a);

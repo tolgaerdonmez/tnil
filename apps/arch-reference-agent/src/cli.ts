@@ -17,7 +17,8 @@ import { context, trace, SpanStatusCode } from '@opentelemetry/api';
 import { Analysis } from '../../arch-agent/src/analysis.ts';
 import { defaultRegistryPath, loadRegistry } from '../../arch-agent/src/registry.ts';
 import { costSummary } from '../../arch-agent/src/report.ts';
-import { checkBudget, setRun } from '../../arch-agent/src/run-state.ts';
+import { addLlmCall, checkBudget, setRun } from '../../arch-agent/src/run-state.ts';
+import { Journal } from '../../arch-agent/src/journal.ts';
 import { DEFAULT_MODEL, modelRuntime, newSession } from '../../arch-agent/src/session.ts';
 import { openRouterConcurrency } from '../../arch-agent/src/openrouter.ts';
 import { initTracing } from '../../arch-agent/src/tracing.ts';
@@ -49,7 +50,7 @@ const { values: args } = parseArgs({
         model: { type: 'string', default: DEFAULT_MODEL }, 'orchestrator-model': { type: 'string' }, 'map-model': { type: 'string' }, 'reduce-model': { type: 'string' }, 'compare-model': { type: 'string' }, 'assign-model': { type: 'string' }, 'findings-model': { type: 'string' }, 'synthesis-model': { type: 'string' },
         phases: { type: 'string' }, 'from-run': { type: 'string' }, 'reuse-ranking': { type: 'boolean' },
         'budget-usd': { type: 'string', default: '1' }, phoenix: { type: 'string', default: env.PHOENIX_COLLECTOR_ENDPOINT ?? 'http://localhost:6006' },
-        'no-orchestrator': { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
+        'no-orchestrator': { type: 'boolean', default: false }, resume: { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
     },
 });
 const USAGE = 'usage: npm run arch-reference -- <run|map|filter|reduce|assign|findings|synthesis|compare|eval|score> --graph <depgraph out dir> --out <run dir> [--arch-run <arch-agent run dir>]\n' +
@@ -59,7 +60,9 @@ const USAGE = 'usage: npm run arch-reference -- <run|map|filter|reduce|assign|fi
     '  --keep-min P (0.5) --jev-concurrency N (8) --model P/ID (openrouter-env/openai/gpt-6-luna; claude-code/<model> for the Claude Agent SDK)\n' +
     '  --orchestrator-model (default --map-model) --map-model --reduce-model --assign-model --findings-model --synthesis-model --compare-model\n' +
     '  --budget-usd N (1, for all phases of the run directory together) --no-orchestrator (dispatch the deterministic partition)\n' +
-    '  --registry FILE (analysis/rules/<repo>.yml) --goldens DIR (analysis/goldens/<repo>) --phoenix URL';
+    '  --registry FILE (analysis/rules/<repo>.yml) --goldens DIR (analysis/goldens/<repo>) --phoenix URL\n' +
+    '  --resume: continue the interrupted run in --out from its journal: finished phases are skipped, the map phase keeps the groups\n' +
+    '    its mappers finished, filter the Jev answers it has, assign the jobs it finished, and the spend so far counts against --budget-usd';
 const PHASES = ['map', 'filter', 'reduce', 'assign', 'findings', 'synthesis'];
 if (args.help || ![...PHASES, 'run', 'eval', 'score'].includes(command)) { console.log(USAGE); process.exit(args.help ? 0 : 2); }
 const num = (k: string, min: number) => { const v = Number((args as any)[k]); if (!Number.isFinite(v) || v < min) { console.error('--' + k + ' must be a number >= ' + min); process.exit(2); } return v; };
@@ -83,6 +86,10 @@ if (!graphDir) { console.log(USAGE); process.exit(2); }
 const analysis = new Analysis({ graphDir, repoDir: args.repo, ignoreFile: args.ignore });
 const outDir = path.resolve(args.out ?? path.join(APP, 'out', analysis.repoName, 'ref-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)));
 mkdirSync(outDir, { recursive: true });
+// The run journal (arch-agent's journal.ts), one per run directory: every LLM call and finished unit of work of each
+// phase as it happens. A phase run without --resume starts its own records over.
+const journal = new Journal(outDir);
+const resume = !!args.resume;
 const part = args.scope ?? meta0?.part ?? 'server';
 const graph = moduleGraph(analysis, part);
 // Under the one-command analysis (PIPELINE_* and PHOENIX_PROJECT_NAME set), the phases join the pipeline's trace and project.
@@ -119,6 +126,18 @@ async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Recor
         sessions: new Map(), openSubagentSpans: [], ref: { graph, dir: outDir, sessions: new Map() },
     } as any;
     setRun(run);
+    run.journal = journal;
+    run.journalScope = name;
+    if (!resume) journal.reset(name);
+    else {
+        // The spend of the interrupted attempt counts again: the phase's budget holds across the resume.
+        for (const r of journal.records(name)) {
+            if (r.t === 'llm') run.llmCalls.push(r.call);
+            else if (r.t === 'rejected') run.rejected.push(r.entry);
+        }
+        if (run.llmCalls.length) console.log('phase ' + name + ': resumed, $' + run.llmCalls.reduce((s, c) => s + c.cost, 0).toFixed(4) + ' spent before the interruption');
+        checkBudget(run);
+    }
     const root = tracer.startSpan('arch-reference ' + name + ' ' + analysis.repoName, { attributes: { 'openinference.span.kind': 'CHAIN', 'session.id': run.runId, 'input.value': name + ' ' + analysis.repoName + '@' + analysis.commit.slice(0, 10) + ', ' + outDir } }, rootContext());
     run.rootSpan = root;
     (run as any).tracePhase = name;
@@ -169,6 +188,8 @@ async function map(run: RefRun, root: any) {
     const span = stepSpan('map', { attributes: { 'openinference.span.kind': 'CHAIN', 'session.id': run.runId, 'input.value': graph.modules.length + ' modules, ' + n + ' groups' } }, root);
     const locOf = new Map(graph.modules.map((m) => [m.name, m]));
     const groupsInfo: Group[] = [];
+    /** Groups whose mapper finished before an interruption (--resume): group id -> its notes file. */
+    const finished = new Map(resume ? [...journal.units('map')].map(([id, r]) => [id, { notes: String(r.notes) }]) : []);
     run.ref.dispatch = async (gs) => {
         const groups: Group[] = gs.map((g) => {
             const mods = [...g.modules];
@@ -188,6 +209,12 @@ async function map(run: RefRun, root: any) {
         const worker = async () => {
             for (let g = queue.shift(); g; g = queue.shift()) {
                 const label = 'mapper:' + g.id;
+                const prior = finished.get(g.id);
+                if (prior && existsSync(path.join(outDir, prior.notes))) {
+                    acks.push({ group: g.id, notes: prior.notes, status: 'done' });
+                    console.log('  ' + label + ': done before the interruption, kept ' + prior.notes);
+                    continue;
+                }
                 if (run.budgetExceeded) { acks.push({ group: g.id, notes: '-', status: 'skipped: budget' }); continue; }
                 let status = 'done';
                 const { s } = await session(run, 'mapper', label, modelId, 'medium', prompt('mapper', { repo: analysis.repoName, reads: g.reads, searches }), span, { group: g, readLimit: g.reads, searchLimit: searches });
@@ -207,6 +234,7 @@ async function map(run: RefRun, root: any) {
                 }
                 console.log('  ' + label + ': ' + status + ', ' + st.items.length + ' notes, ' + st.proposals.length + ' proposals, ' + st.reads.size + '/' + g.reads + ' files, ' + st.searches + ' searches');
                 acks.push({ group: g.id, notes: path.relative(outDir, file), status });
+                if (status === 'done') journal.append({ t: 'unit', scope: 'map', id: g.id, status, notes: path.relative(outDir, file) });
                 s.dispose();
             }
         };
@@ -214,7 +242,19 @@ async function map(run: RefRun, root: any) {
         return acks.sort((x, y) => x.group.localeCompare(y.group));
     };
     let orchestrator = 'llm';
-    if (!args['no-orchestrator']) {
+    const groupsFile = path.join(outDir, 'groups.json');
+    if (resume && existsSync(groupsFile)) {
+        // The orchestrator dispatched its groups before the interruption: the same groups again, without the orchestrator;
+        // mappers that finished keep their notes.
+        const saved: Group[] = JSON.parse(readFileSync(groupsFile, 'utf8')).groups ?? [];
+        if (saved.length) {
+            orchestrator = 'resumed';
+            run.ref.dispatched = true;
+            console.log('map: resumed with the ' + saved.length + ' groups dispatched before the interruption, ' + [...finished.keys()].filter((id) => saved.some((g) => g.id === id)).length + ' of them finished');
+            await run.ref.dispatch(saved.map((g) => ({ id: g.id, modules: g.modules, brief: g.brief })));
+        }
+    }
+    if (!run.ref.dispatched && !args['no-orchestrator']) {
         const { s } = await session(run, 'orchestrator', 'orchestrator', args['orchestrator-model'] ?? modelId, 'low', prompt('orchestrator', { repo: analysis.repoName, n }), span);
         run.rootSessionId = s.sessionId;
         const sug = suggested.map((g, k) => '- group ' + (k + 1) + ': ' + g.join(', ') + ' (' + g.reduce((t, m) => t + (locOf.get(m)?.loc ?? 0), 0) + ' LOC)').join('\n');
@@ -239,8 +279,11 @@ async function map(run: RefRun, root: any) {
 async function filter(run: RefRun, root: any) {
     const span = stepSpan('filter', { attributes: { 'openinference.span.kind': 'CHAIN', 'session.id': run.runId } }, root);
     const min = num('keep-min', 0);
+    // Jev answers from before an interruption (--resume) are kept; their cost is already in the phase's restored spend.
+    const known = new Map(resume ? journal.records('filter', 'jev').map((r) => [String(r.id), r.answer]) : []);
+    if (known.size) console.log('filter: ' + known.size + ' Jev answers from before the interruption');
     const res = await runFilter(path.join(outDir, 'notes'), path.join(outDir, 'filtered'), {
-        min, concurrency: Math.floor(num('jev-concurrency', 1)),
+        min, concurrency: Math.floor(num('jev-concurrency', 1)), known,
         onCall: (it, a, ms, err) => {
             emit({
                 kind: 'point', phase: 'filter', action: 'filter.decision', parent_id: spanId(span), agent: 'jev-filter', target: it.evidence?.[0]?.path, target_kind: 'file',
@@ -250,7 +293,11 @@ async function filter(run: RefRun, root: any) {
             const s = tracer.startSpan('jev:' + it.id, { attributes: { 'openinference.span.kind': 'LLM', 'llm.model_name': 'jev-latest', 'llm.provider': 'typesafe', 'session.id': run.runId, 'input.value': it.title, 'output.value': a ? 'relevant ' + a.relevant.toFixed(3) + ', ' + a.why : 'failed: ' + err, 'llm.token_count.prompt': a?.input ?? 0, 'llm.cost.total': a?.cost ?? 0, 'arch.cached': !!a?.cached } }, trace.setSpan(context.active(), span));
             if (!a) s.setStatus({ code: SpanStatusCode.ERROR, message: err ?? 'failed' });
             s.end();
-            if (a) { run.llmCalls.push({ sessionId: 'jev', agent: 'jev-filter', model: 'typesafe/jev-latest', input: a.input, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: a.input, cost: a.cost, ms, at: new Date().toISOString() }); checkBudget(run); }
+            if (a) {
+                addLlmCall(run, { sessionId: 'jev', agent: 'jev-filter', model: 'typesafe/jev-latest', input: a.input, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: a.input, cost: a.cost, ms, at: new Date().toISOString() });
+                journal.append({ t: 'jev', scope: 'filter', id: it.id, answer: a });
+                checkBudget(run);
+            }
         },
     });
     span.setAttribute('output.value', res.before + ' -> ' + res.after + ' items');
@@ -315,12 +362,17 @@ async function assign(run: RefRun, root: any) {
     run.ref.assigned = new Map();
     const byMod = new Map<string, UnitFile[]>();
     for (const f of open) (byMod.get(f.module) ?? byMod.set(f.module, []).get(f.module)!).push(f);
-    const jobs: { mod: string; fs: UnitFile[] }[] = [];
-    for (const [mod, fs] of [...byMod].sort((x, y) => x[0].localeCompare(y[0]))) for (let k = 0; k < fs.length; k += 300) jobs.push({ mod, fs: fs.slice(k, k + 300) });
+    const jobs: { mod: string; k: number; fs: UnitFile[] }[] = [];
+    for (const [mod, fs] of [...byMod].sort((x, y) => x[0].localeCompare(y[0]))) for (let k = 0; k < fs.length; k += 300) jobs.push({ mod, k, fs: fs.slice(k, k + 300) });
+    // Jobs finished before an interruption (--resume) keep what the agent assigned.
+    const finishedJobs = resume ? journal.units('assign') : new Map();
+    for (const r of finishedJobs.values()) for (const [k, t] of r.assigned ?? []) run.ref.assigned.set(k, t);
+    if (finishedJobs.size) console.log('assign: ' + finishedJobs.size + ' of ' + jobs.length + ' agent jobs finished before the interruption');
+    const jobId = (job: { mod: string; k: number }) => job.mod + '#' + job.k;
     const modelId = args['assign-model'] ?? args.model!;
     const isOpen = (f: UnitFile) => !run.ref.assigned!.has(f.path) && ![...run.ref.assigned!.keys()].some((k) => k.startsWith(f.path + '#'));
-    const runJob = async (job: { mod: string; fs: UnitFile[] }) => {
-        if (run.budgetExceeded) return;
+    const runJob = async (job: { mod: string; k: number; fs: UnitFile[] }) => {
+        if (finishedJobs.has(jobId(job)) || run.budgetExceeded) return;
         const { s } = await session(run, 'assigner', 'assigner:' + job.mod, modelId, 'low', prompt('assigner', { repo: analysis.repoName }), span);
         const m = ref.mapping.find((x: any) => x.current === job.mod);
         const tlist = (mapped.get(job.mod) ?? []).map((t) => { const x = ref.modules.find((y: any) => y.name === t); return '- ' + t + ' (' + x.kind + '): ' + x.responsibility + ' Owns: ' + x.owns.join('; ') + '. Public interface: ' + (x.public_interface.join('; ') || 'none'); });
@@ -328,6 +380,10 @@ async function assign(run: RefRun, root: any) {
         await s.prompt(['Current module: ' + job.mod + (m ? ' (' + m.action + ': ' + m.detail + ')' : ''), '', 'Its target modules:', ...tlist, '', 'Files to assign (' + job.fs.length + '), with their top-level symbols:', ...flist, '', 'Assign every file with record_assignment.'].join('\n'));
         for (let k = 0; k < 2 && job.fs.some(isOpen) && !run.budgetExceeded; k++) await s.prompt('Still unassigned: ' + job.fs.filter(isOpen).slice(0, 80).map((f) => f.path).join(', ') + '. Assign them with record_assignment, then reply done.');
         s.dispose();
+        if (!run.budgetExceeded) {
+            const paths = new Set(job.fs.map((f) => f.path));
+            journal.append({ t: 'unit', scope: 'assign', id: jobId(job), status: 'done', assigned: [...run.ref.assigned!].filter(([k]) => paths.has(k.split('#')[0])) });
+        }
     };
     const queue = jobs.slice();
     const conc = await openRouterConcurrency([modelId], Math.min(4, maxParallel), { budgetUsd: run.budget.usd });
@@ -527,7 +583,12 @@ try {
         const todo = command === 'run' ? listed ?? PHASES.filter((p) => p !== 'synthesis' || args['arch-run'] || meta0?.archRun) : [command];
         if (!fns[todo[0]]) throw new Error('unknown command ' + command);
         // a synthesis that reuses the recorded ranking is its own phase record, so the LLM run's cost and time stay in run.json
-        for (const p of todo) await phase(p === 'synthesis' && args['reuse-ranking'] ? 'synthesis-reuse' : p, fns[p]);
+        for (const p of todo) {
+            const name = p === 'synthesis' && args['reuse-ranking'] ? 'synthesis-reuse' : p;
+            // --resume: a phase that finished before the interruption keeps its output.
+            if (resume && runMeta().phases?.[name]?.status === 'finished') { console.log('phase ' + name + ': finished before the interruption, kept'); continue; }
+            await phase(name, fns[p]);
+        }
         console.log('output: ' + outDir);
     }
 } catch (e) { if (!process.exitCode) process.exitCode = 1; console.error((e as Error).message); }
