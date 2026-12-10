@@ -150,7 +150,11 @@ test('only openrouter-env/ is openrouter; every other model is its own provider 
 test("a model outside OpenRouter that only the repository's file names needs the user's confirmation", () => {
     assert.equal(resolveLlm({}, { model: API }).needsTrust, true);
     assert.equal(resolveLlm({}, { model: 'openrouter/openai/gpt-6-luna' }).needsTrust, true);
-    assert.equal(resolveLlm({}, { models: { reviewer: API } }, { model: 'anthropic/claude-haiku-5-5' }).needsTrust, true, 'one role, on the provider you use');
+    assert.equal(resolveLlm({}, { models: { reviewer: API } }, { model: 'anthropic/claude-haiku-5-5' }).needsTrust, false, 'your own config selects the provider');
+    assert.equal(resolveLlm({}, { model: API }, { models: { reviewer: 'anthropic/claude-haiku-5-5' } }).needsTrust, false, 'one role in your own config');
+    const flagged = resolveLlm({ roleModels: { reviewer: 'anthropic/claude-haiku-5-5' } }, { model: API });
+    assert.deepEqual([flagged.needsTrust, flagged.models.reviewer, flagged.models.mapper], [false, 'anthropic/claude-haiku-5-5', API], 'one role by flag');
+    assert.equal(resolveLlm({}, { model: API }, { model: 'google/gemini' }).needsTrust, true, 'you selected another provider');
     assert.equal(resolveLlm({}, { model: API }, { model: API }).needsTrust, false, 'your own config names it');
     assert.equal(resolveLlm({}, { model: API }, { models: { reviewer: API } }).needsTrust, false);
     assert.equal(resolveLlm({ model: API }, { model: API }).needsTrust, false, 'the flag names it');

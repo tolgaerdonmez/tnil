@@ -146,10 +146,8 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
     }
     const explicit = enabled && enabledSource !== 'default';
     const ownModels = [flags.model, ...Object.values(flags.roleModels ?? {}), user.model, ...Object.values(user.models ?? {})].filter((m) => m !== undefined);
-    const userSelectsClaude = user.provider === 'claude-code' || ownModels.some((m) => providerOf(m) === 'claude-code');
-    const needsTrust = enabled && (provider === 'claude-code'
-        ? providerSource === 'repo' && !userSelectsClaude
-        : provider !== 'openrouter' && ROLES.some((r) => modelSources[r] === 'repo' && !ownModels.includes(models[r])));
+    const userSelects = [flags.provider, user.provider, ...ownModels.map(providerOf)].includes(provider);
+    const needsTrust = enabled && provider !== 'openrouter' && !userSelects;
     return {
         enabled, explicit, reference, provider, models, budgetUsd, maxParallelSubagents: maxParallel,
         sources: { provider: providerSource, models: modelSources, budgetUsd: budgetSource, maxParallelSubagents: parallelSource, enabled: enabledSource, reference: referenceSource },

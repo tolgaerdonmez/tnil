@@ -268,6 +268,11 @@ test("a repository's .tnil that names a model outside OpenRouter needs the user'
     mkdirSync(path.join(clone, '.tnil'), { recursive: true });
     writeFileSync(path.join(clone, '.tnil', 'config.yml'), 'version: 1\nllm:\n  model: anthropic/claude-opus-5-5\n  budgetUsd: 500\n');
     const t = await resolveTarget({ directory: clone });
+    // One role by flag selects the provider: no fallback, so no mismatch (the missing rule registry is the only error).
+    const own = { roleModels: { reviewer: 'anthropic/claude-haiku-5-5' } };
+    await assert.rejects(llmSettings(t, options({ directory: clone, llm: own }), []), (e) => e instanceof TnilError && /rule registry/.test(e.message) && !/not confirmed/.test(e.message));
+    // A run that asked for the stages and fails after falling back says that the confirmation is missing.
+    await assert.rejects(llmSettings(t, options({ directory: clone, llm: { reference: true } }), []), (e) => e instanceof TnilError && e.exitCode === 2 && /selects anthropic, which was not confirmed/.test(e.message));
     const refused: string[] = [];
     await llmSettings(t, options({ directory: clone, llm: {} }), refused);
     assert.match(refused[0], /selects anthropic, which was not confirmed \(no terminal to ask on\), so the LLM stages use openrouter/);

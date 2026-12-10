@@ -245,6 +245,7 @@ async function llmConfigs(t: Resolved): Promise<{ repo: LlmConfig; user: LlmConf
 export async function llmSettings(t: Resolved, o: AnalysisOptions, warnings: string[]): Promise<LlmSettings | null> {
     const { repo, user } = await llmConfigs(t);
     let s = resolveLlm(o.llm, repo, user);
+    let unconfirmed = '';
     if (s.needsTrust && !isTrusted(t.root, s.provider)) {
         const { provider } = s;
         const claude = provider === 'claude-code';
@@ -258,14 +259,15 @@ export async function llmSettings(t: Resolved, o: AnalysisOptions, warnings: str
             o.log(`tnil: ${provider} allowed for ${t.root}; tnil will not ask again for this repository`);
         } else {
             s = resolveLlm(o.llm, withoutUnconfirmed(repo), user);
-            warnings.push(`the repository's .tnil selects ${provider}, which was not confirmed${o.confirm ? '' : ' (no terminal to ask on)'}, so the LLM stages use ${s.provider}; pass ${claude ? '--ai-provider claude-code' : `--model ${wanted.split(', ')[0]}`} to use it`);
+            unconfirmed = `the repository's .tnil selects ${provider}, which was not confirmed${o.confirm ? '' : ' (no terminal to ask on)'}, so the LLM stages use ${s.provider}; pass ${claude ? '--ai-provider claude-code' : `--model ${wanted.split(', ')[0]}`} to use it`;
+            warnings.push(unconfirmed);
         }
     }
     for (const n of s.notes) o.log(`tnil: note: ${n}`);
     if (!s.enabled) return null;
     const missing = llmMissing(t, s);
     if (missing) {
-        if (s.explicit) throw missing;
+        if (s.explicit) throw unconfirmed ? new TnilError(`${missing.message}\n${unconfirmed}`, missing.exitCode) : missing;
         warnings.push(`the LLM stages did not run: ${missing.message.split('\n')[0].replace(/^the LLM stages /, 'they ')}; pass --no-llm to leave them out`);
         return null;
     }
