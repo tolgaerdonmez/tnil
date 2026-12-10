@@ -1,7 +1,7 @@
 """The ``.tnil/`` config directory: the ``lint:`` section of ``config.yml`` and the tools it configures.
 
 The directory is shared by the three tnil apps; the general reference is ``apps/depgraph/README.md``. This module reads
-only ``version`` and ``lint:`` strictly; the other known top-level sections belong to depgraph and arch-agent and are
+only ``version`` and ``lint:`` strictly; the other known top-level sections belong to depgraph, arch-agent and tnil and are
 accepted without inspection. Every problem is a :class:`ConfigError` whose message reads
 ``<file>: <key path>: <message>``; the command line turns it into exit code 2.
 """
@@ -26,7 +26,7 @@ CONFIG_FILE = "config.yml"
 IGNORE_FILE = "ignore.yml"
 VERSION = 1
 # Top-level sections other apps own; accepted here without inspection.
-OTHER_SECTIONS = ("history", "clustering", "groups", "drift", "signals", "fixFirst", "rules", "agent")
+OTHER_SECTIONS = ("history", "clustering", "groups", "drift", "signals", "fixFirst", "rules", "agent", "llm")
 LANGUAGES = tuple(sorted(set(LANGUAGE_BY_EXT.values())))
 UNTRUSTED = "untrusted config: pass --trust-config"
 

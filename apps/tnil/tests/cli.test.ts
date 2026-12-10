@@ -40,7 +40,8 @@ describe('tnil', () => {
 
     test('the usage of check documents every option of the spec', () => {
         for (const s of ['--top', '--min-score', '--no-preview', '--preview', '--port', '--host', '--json', '--lint', '--lint-findings',
-            '--llm', '--model', '--scope', '--budget-usd', '--history-months', '--name', '--out', '--verbose', '--quiet', '--no-color', '--help']) {
+            '--no-llm', '--reference', '--no-reference', '--ai-provider', '--model', '--role-model', '--max-parallel-subagents', '--scope', '--budget-usd',
+            '--history-months', '--name', '--out', '--verbose', '--quiet', '--no-color', '--help']) {
             assert.ok(CHECK_USAGE.includes(s), s);
         }
         assert.match(CHECK_USAGE, /simplification/);

@@ -87,6 +87,7 @@ export function artemisAnalysis(): Analysis {
         warnings: [],
         recommendations: [ARTEMIS_TOP, ...Array.from({ length: 99 }, (_, i) => filler(i + 1))],
         viewerDir: null,
+        llm: null,
     };
 }
 
@@ -103,5 +104,6 @@ export function noHistoryAnalysis(): Analysis {
         warnings: ['no git history in the window, so hotspots, rule breaks, cycles and change coupling cannot be ranked'],
         recommendations: [drift(1, 0.22), drift(2, 0.2), drift(3, 0.1)],
         viewerDir: null,
+        llm: null,
     };
 }

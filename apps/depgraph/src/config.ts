@@ -35,6 +35,16 @@ export interface LintConfig {
     toolsByLanguage?: Record<string, string[]>; tools?: Record<string, LintToolConfig>;
 }
 export interface AgentConfig { scope?: string; candidates?: number; pairs?: number; freeReads?: number; budgetUsd?: number }
+/** The roles of tnil's LLM stages: arch-agent's reviewers, then the arch-reference-agent swarm. */
+export const LLM_ROLES = ['reviewer', 'orchestrator', 'mapper', 'reducer', 'assigner', 'finder', 'synthesizer'] as const;
+export type LlmRole = typeof LLM_ROLES[number];
+export const AI_PROVIDERS = ['openrouter', 'claude-code'] as const;
+export type AiProvider = typeof AI_PROVIDERS[number];
+/** How tnil runs its LLM stages (`llm:` of config.yml); tnil's flags win over it. */
+export interface LlmConfig {
+    enabled?: boolean; reference?: boolean; provider?: AiProvider; model?: string;
+    models?: Partial<Record<LlmRole, string>>; budgetUsd?: number; maxParallelSubagents?: number;
+}
 export interface TnilConfig {
     /** maxCommitFiles/minShared/minDegree of config.yml's `history` live in arch.history. */
     history: { months: number };
@@ -44,6 +54,7 @@ export interface TnilConfig {
     rules: Record<string, { enabled: boolean }>;
     lint: LintConfig;
     agent: AgentConfig;
+    llm: LlmConfig;
 }
 
 /** A configuration problem; the message reads `<file>: <key path>: <message>`. */
@@ -147,9 +158,11 @@ interface ConfigPatch {
     rules?: Record<string, { enabled: boolean }>;
     lint?: LintConfig;
     agent?: AgentConfig;
+    llm?: LlmConfig;
 }
 
-const TOP_KEYS = ['version', 'history', 'clustering', 'groups', 'drift', 'signals', 'fixFirst', 'rules', 'lint', 'agent'] as const;
+const TOP_KEYS = ['version', 'history', 'clustering', 'groups', 'drift', 'signals', 'fixFirst', 'rules', 'lint', 'agent', 'llm'] as const;
+const MODEL_ID = /^[^/\s]+\/\S+$/;
 const DRIFT_INTS = ['minGroupFiles', 'minClusterFiles'];
 const DRIFT_SHARES = ['minStable', 'splitShare', 'mixShare'];
 
@@ -220,7 +233,48 @@ function validate(raw: unknown, c: Checker): ConfigPatch {
         pick(a, o, 'budgetUsd', (v) => c.num(v, 'agent.budgetUsd', 0));
         out.agent = o;
     }
+    if (top.llm !== undefined) out.llm = llm(top.llm, c);
     return out;
+}
+
+/** Validates an `llm:` section (config.yml of a repository, or tnil's user config). */
+function llm(raw: unknown, c: Checker): LlmConfig {
+    const l = c.map(raw, 'llm', ['enabled', 'reference', 'provider', 'model', 'models', 'budgetUsd', 'maxParallelSubagents']), out: Obj = {};
+    pick(l, out, 'enabled', (v) => c.bool(v, 'llm.enabled'));
+    pick(l, out, 'reference', (v) => c.bool(v, 'llm.reference'));
+    pick(l, out, 'provider', (v) => {
+        if (!(AI_PROVIDERS as readonly unknown[]).includes(v)) c.fail('llm.provider', `expected one of ${AI_PROVIDERS.join(', ')}, got ${describe(v)}`);
+        return v;
+    });
+    const model = (v: unknown, key: string) => {
+        const s = c.str(v, key);
+        if (!MODEL_ID.test(s)) c.fail(key, `expected <provider>/<model id>, got ${describe(v)}`);
+        return s;
+    };
+    pick(l, out, 'model', (v) => model(v, 'llm.model'));
+    pick(l, out, 'models', (v) => {
+        const m = c.map(v, 'llm.models', LLM_ROLES), o: Obj = {};
+        for (const role of LLM_ROLES) pick(m, o, role, (x) => model(x, `llm.models.${role}`));
+        return o;
+    });
+    pick(l, out, 'budgetUsd', (v) => {
+        if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) c.fail('llm.budgetUsd', `expected a number above 0, got ${describe(v)}`);
+        return v;
+    });
+    pick(l, out, 'maxParallelSubagents', (v) => c.int(v, 'llm.maxParallelSubagents', 1));
+    return out as LlmConfig;
+}
+
+/** Reads and validates the `llm:` section of a YAML file with only `version` and `llm` (tnil's user config). */
+export function loadLlmFile(file: string): LlmConfig {
+    if (!existsSync(file)) return {};
+    let raw: unknown;
+    try { raw = parseYaml(readFileSync(file, 'utf8')); } catch (e) { throw new ConfigError(`${file}: (yaml): ${(e as Error).message.split('\n')[0]}`); }
+    if (raw === null || raw === undefined) return {};
+    const c = new Checker(file);
+    const top = c.map(raw, '(root)', ['version', 'llm']);
+    if (top.version !== undefined && top.version !== CONFIG_VERSION) c.fail('version', `must be ${CONFIG_VERSION}, got ${describe(top.version)}`);
+    return top.llm === undefined ? {} : llm(top.llm, c);
 }
 
 function fixFirst(raw: unknown, c: Checker): NonNullable<ConfigPatch['fixFirst']> {
@@ -319,6 +373,7 @@ export function defaultConfig(): TnilConfig {
         rules: {},
         lint: {},
         agent: {},
+        llm: {},
     };
 }
 
@@ -345,6 +400,7 @@ function merge(p: ConfigPatch): TnilConfig {
     cfg.rules = p.rules ?? {};
     cfg.lint = p.lint ?? {};
     cfg.agent = p.agent ?? {};
+    cfg.llm = p.llm ?? {};
     return cfg;
 }
 
@@ -361,6 +417,7 @@ export function configYaml(cfg: TnilConfig): Obj {
         rules: cfg.rules,
         lint: cfg.lint,
         agent: cfg.agent,
+        llm: cfg.llm,
     };
 }
 
@@ -479,6 +536,20 @@ ${Object.entries(a.drift).map(([key, v]) => `#   ${key}: ${v}`).join('\n')}
 # agent:
 #   scope: server
 #   candidates: 6
+
+# How tnil runs its LLM stages; tnil's flags win over these keys. Providers: ${AI_PROVIDERS.join(', ')}.
+# A repository that selects claude-code or a model outside OpenRouter here runs on the Claude plan or credential of
+# whoever runs tnil, so tnil asks that person once per repository, unless their own config or flag selects it too.
+# Their own budgetUsd wins over this one; without one, tnil also asks before a budgetUsd above the default.
+# llm:
+#   enabled: true
+#   reference: false
+#   provider: openrouter
+#   model: openrouter-env/openai/gpt-6-luna
+#   models:
+#     synthesizer: openrouter-env/openai/gpt-6-sol
+#   budgetUsd: 1
+#   maxParallelSubagents: 4
 `;
 }
 

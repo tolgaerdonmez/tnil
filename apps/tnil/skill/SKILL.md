@@ -5,7 +5,7 @@ description: Find the most important code-quality problem of this repository to 
 
 # Fix first with tnil
 
-`tnil check` analyses the repository's dependency graph and git history and ranks what to fix first. It uses no LLM by default.
+`tnil check` analyses the repository's dependency graph and git history and ranks what to fix first. When the repository has a rule registry and a model key is set, it also runs LLM reviewers by default; `--no-llm` leaves them out (no key, no network).
 
 ## Run it
 

@@ -10,6 +10,7 @@
  */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { askOnTerminal } from '../../arch-agent/src/backends/usage-gate.ts';
 import { TnilError, type Io } from './contract.ts';
 import { CHECK_USAGE, USAGE, usage } from './commands/help.ts';
 
@@ -19,7 +20,9 @@ export function version(): string {
 }
 
 function processIo(): Io {
-    return { stdout: process.stdout, stderr: process.stderr, env: process.env, cwd: process.cwd() };
+    const io: Io = { stdout: process.stdout, stderr: process.stderr, env: process.env, cwd: process.cwd() };
+    if (process.stdin.isTTY && process.stderr.isTTY) io.confirm = (q) => askOnTerminal(q);
+    return io;
 }
 
 export async function main(argv: string[], io: Io = processIo()): Promise<number> {

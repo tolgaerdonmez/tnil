@@ -65,7 +65,7 @@ describe('tnil end to end', { skip, timeout: 180_000 }, () => {
     before(() => {
         // realpath: on macOS the temporary directory is behind a symlink (/var -> /private/var) and tnil reports the real path.
         tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'tnil-e2e-')));
-        env = { ...process.env, XDG_CACHE_HOME: path.join(tmp, 'cache'), NO_COLOR: '1' };
+        env = { ...process.env, XDG_CACHE_HOME: path.join(tmp, 'cache'), XDG_CONFIG_HOME: path.join(tmp, 'config'), NO_COLOR: '1' };
         delete env.CI;
         makeRepo();
     });

@@ -1,3 +1,5 @@
+import type { LlmFlags, Role } from './analysis/settings.ts';
+
 export type Kind = 'hotspot' | 'boundary' | 'cycle' | 'coupling' | 'drift' | 'agent';
 export type Source = 'static' | 'rule-check' | 'review' | 'agent-discovered' | 'reference';
 
@@ -43,6 +45,8 @@ export interface Analysis {
     recommendations: Recommendation[];
     /** Directory with index.html, or null when built without the viewer. */
     viewerDir: string | null;
+    /** How the LLM stages ran, or null when they did not run (--no-llm, or skipped for a missing prerequisite). */
+    llm: { provider: string; models: Record<Role, string>; budgetUsd: number; maxParallelSubagents: number | null; reference: boolean } | null;
 }
 
 export interface AnalysisOptions {
@@ -56,18 +60,17 @@ export interface AnalysisOptions {
     viewer: boolean;
     lint: boolean;
     lintFindings?: string;
-    llm: boolean;
-    /** The arch-reference-agent swarm after the review (needs llm); its ranked list feeds Fix first. */
-    reference?: boolean;
-    model: string;
+    /** The LLM flags as given; the repository's and the user's `llm:` config fill in the rest (analysis/settings.ts). */
+    llm: LlmFlags;
     scope: string;
-    budgetUsd: number;
     historyMonths: number;
     verbose: boolean;
     /** Progress and forwarded tool output; the caller sends it to stderr. */
     log(line: string): void;
     /** Aborting it stops the running child process. */
     signal?: AbortSignal;
+    /** Asks the user a yes/no question on the terminal; absent without one (the answer is then no). */
+    confirm?: (question: string) => Promise<boolean>;
 }
 
 export interface Selection { shown: Recommendation[]; eligible: number; ranked: number; best: number | null }
@@ -75,7 +78,7 @@ export interface Selection { shown: Recommendation[]; eligible: number; ranked: 
 export interface CheckReport {
     schemaVersion: 1;
     target: Target;
-    options: { top: number | 'all'; minScore: number; lint: boolean; llm: boolean; reference: boolean; historyMonths: number };
+    options: { top: number | 'all'; minScore: number; lint: boolean; llm: boolean; reference: boolean; aiProvider: string | null; historyMonths: number };
     totals: Analysis['totals'];
     history: Analysis['history'];
     stages: StageInfo[];
@@ -93,6 +96,8 @@ export interface Io {
     stderr: { write(s: string): unknown };
     env: Record<string, string | undefined>;
     cwd: string;
+    /** A yes/no question on the terminal; absent when stdin or stderr is not a terminal. */
+    confirm?: (question: string) => Promise<boolean>;
 }
 
 /** An error with the exit code it should end the process with: 1 failure, 2 usage. */

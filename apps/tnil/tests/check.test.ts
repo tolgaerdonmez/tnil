@@ -25,6 +25,7 @@ const ANALYSIS: Analysis = {
     warnings: [],
     recommendations: [rec(1, 0.9), rec(2, 0.4), rec(3, 0.7)],
     viewerDir: '/work/depgraph',
+    llm: null,
 };
 
 interface Run {
@@ -139,16 +140,14 @@ describe('options', () => {
         const r = await run([]);
         assert.equal(r.code, 0);
         assert.deepEqual(r.selectArgs, { top: 1, minScore: 0.5, scope: '' });
-        assert.deepEqual(r.reportOptions, { top: 1, minScore: 0.5, lint: false, llm: false, reference: false, historyMonths: 12 });
+        assert.deepEqual(r.reportOptions, { top: 1, minScore: 0.5, lint: false, llm: false, reference: false, aiProvider: null, historyMonths: 12 });
         const a = r.analysis!;
         assert.equal(a.directory, tmp);
-        assert.equal(a.model, 'hackatum/gpt-6-luna');
         assert.equal(a.scope, 'server');
-        assert.equal(a.budgetUsd, 2);
         assert.equal(a.historyMonths, 12);
         assert.equal(a.lint, false);
-        assert.equal(a.llm, false);
-        assert.equal(a.reference, false);
+        // No LLM flag given: the .tnil and user config and the defaults decide (analysis/settings.ts).
+        assert.deepEqual(a.llm, {});
         assert.equal(a.workDir, undefined);
         assert.equal(a.name, undefined);
         assert.ok(a.signal instanceof AbortSignal);
@@ -159,19 +158,17 @@ describe('options', () => {
         const lintFile = path.join(tmp, 'findings.json');
         writeFileSync(lintFile, '{}');
         const r = await run(['.', '-n', 'all', '--min-score', '0', '--lint-findings', 'findings.json', '--out', 'work', '--name', 'Demo',
-            '--history-months', '0', '--budget-usd', '0.5', '--model', 'anthropic/claude', '--scope', 'client', '--llm', '-v']);
+            '--history-months', '0', '--budget-usd', '0.5', '--model', 'anthropic/claude', '--scope', 'client', '-v']);
         assert.equal(r.code, 0);
         assert.deepEqual(r.selectArgs, { top: 'all', minScore: 0, scope: '' });
         assert.equal(r.analysis!.lintFindings, lintFile);
         assert.equal(r.analysis!.workDir, path.join(tmp, 'work'));
         assert.equal(r.analysis!.name, 'Demo');
         assert.equal(r.analysis!.historyMonths, 0);
-        assert.equal(r.analysis!.budgetUsd, 0.5);
-        assert.equal(r.analysis!.model, 'anthropic/claude');
+        assert.deepEqual(r.analysis!.llm, { model: 'anthropic/claude', budgetUsd: 0.5 });
         assert.equal(r.analysis!.scope, 'client');
-        assert.equal(r.analysis!.llm, true);
         assert.equal(r.analysis!.verbose, true);
-        assert.deepEqual(r.reportOptions, { top: 'all', minScore: 0, lint: true, llm: true, reference: false, historyMonths: 0 });
+        assert.deepEqual(r.reportOptions, { top: 'all', minScore: 0, lint: true, llm: false, reference: false, aiProvider: null, historyMonths: 0 });
         assert.equal(r.stdout, 'TEXT 1,2,3 -\n');
     });
 
@@ -187,11 +184,24 @@ describe('options', () => {
         assert.equal((await run([])).analysis!.noConfig, false);
     });
 
-    test('--reference with --llm is passed on and reported', async () => {
-        const r = await run(['--llm', '--reference']);
+    test('--reference is passed on; the report shows how the LLM stages ran', async () => {
+        const llm = { provider: 'claude-code' as const, models: {} as any, budgetUsd: 10, maxParallelSubagents: 3, reference: true };
+        const r = await run(['--reference'], { fakes: { runAnalysis: async () => ({ ...ANALYSIS, llm }) } });
         assert.equal(r.code, 0);
-        assert.equal(r.analysis!.reference, true);
-        assert.deepEqual(r.reportOptions, { top: 1, minScore: 0.5, lint: false, llm: true, reference: true, historyMonths: 12 });
+        assert.deepEqual(r.analysis!.llm, { reference: true });
+        assert.deepEqual(r.reportOptions, { top: 1, minScore: 0.5, lint: false, llm: true, reference: true, aiProvider: 'claude-code', historyMonths: 12 });
+    });
+
+    test('the LLM flags: --no-llm, --ai-provider, --model, --role-model, --budget-usd, --max-parallel-subagents', async () => {
+        assert.deepEqual((await run(['--no-llm'])).analysis!.llm, { llm: false });
+        assert.deepEqual((await run(['--no-reference'])).analysis!.llm, { reference: false });
+        const r = await run(['--ai-provider', 'claude-code', '--role-model', 'reviewer=claude-code/claude-sonnet-5-5', '--role-model', 'synthesizer = claude-code/claude-opus-5-5',
+            '--budget-usd', '3', '--max-parallel-subagents', '2']);
+        assert.equal(r.code, 0);
+        assert.deepEqual(r.analysis!.llm, {
+            provider: 'claude-code', roleModels: { reviewer: 'claude-code/claude-sonnet-5-5', synthesizer: 'claude-code/claude-opus-5-5' }, budgetUsd: 3, maxParallelSubagents: 2,
+        });
+        assert.deepEqual((await run(['--model', 'claude-code/claude-haiku-5-5'])).analysis!.llm, { model: 'claude-code/claude-haiku-5-5' });
     });
 
     test('--top 3 and --min-score', async () => {
@@ -220,7 +230,16 @@ describe('options', () => {
         ['empty host', ['--host', '']],
         ['--preview with --no-preview', ['--preview', '--no-preview']],
         ['--lint with --lint-findings', ['--lint', '--lint-findings', 'x.json']],
-        ['--reference without --llm', ['--reference']],
+        ['--reference with --no-llm', ['--reference', '--no-llm']],
+        ['the removed --llm', ['--llm']],
+        ['--reference with --no-reference', ['--reference', '--no-reference']],
+        ['unknown --ai-provider', ['--ai-provider', 'hackatum']],
+        ['--model of another provider than --ai-provider', ['--ai-provider', 'claude-code', '--model', 'openrouter-env/openai/gpt-6-luna']],
+        ['--role-model of another provider than --model', ['--model', 'claude-code/claude-haiku-5-5', '--role-model', 'reviewer=openrouter-env/openai/gpt-6-luna']],
+        ['--role-model without a role', ['--role-model', 'claude-code/claude-haiku-5-5']],
+        ['--role-model with an unknown role', ['--role-model', 'judge=claude-code/claude-haiku-5-5']],
+        ['--no-llm with --ai-provider', ['--no-llm', '--ai-provider', 'claude-code']],
+        ['max-parallel-subagents 0', ['--max-parallel-subagents', '0']],
         ['missing lint findings file', ['--lint-findings', 'nope.json']],
         ['--config with --no-config', ['--config', '.', '--no-config']],
         ['missing config directory', ['--config', 'no-such-dir']],

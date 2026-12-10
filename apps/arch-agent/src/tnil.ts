@@ -15,7 +15,7 @@ import { DOSSIER_DEFAULTS } from './dossier.ts';
 /** Built-in defaults of the options `agent:` can set (strings, as parseArgs gives flags). */
 export const AGENT_DEFAULTS = {
     scope: 'server', candidates: String(DOSSIER_DEFAULTS.files), pairs: String(DOSSIER_DEFAULTS.pairs),
-    'free-reads': String(DOSSIER_DEFAULTS.freeReads), 'budget-usd': '2',
+    'free-reads': String(DOSSIER_DEFAULTS.freeReads), 'budget-usd': '1',
 } as const;
 export type AgentOption = keyof typeof AGENT_DEFAULTS;
 const AGENT_KEY: Record<AgentOption, keyof AgentConfig> = { scope: 'scope', candidates: 'candidates', pairs: 'pairs', 'free-reads': 'freeReads', 'budget-usd': 'budgetUsd' };
