@@ -164,7 +164,7 @@ tnil check ─> src/cli.ts (dispatch, help, version)
                 └─ buildReport, renderText / renderJson     src/analysis/render.ts
 ```
 
-- `src/analysis/settings.ts` resolves the LLM settings (flags, the repository's and the user's `llm:`, defaults) and keeps the per-repository confirmation for claude-code; `runAnalysis` passes each role's model, the budget and the cap to the pipeline, and answers the stages' question about paid extra usage (a file in `<--out>/ask/`) on the terminal.
+- `src/analysis/settings.ts` resolves the LLM settings (flags, the repository's and the user's `llm:`, defaults) and keeps the per-repository confirmations (see [LLM stages](#llm-stages)); `runAnalysis` passes each role's model, the budget and the cap to the pipeline, and answers the stages' question about paid extra usage (a file in `<--out>/ask/`) on the terminal.
 - `src/contract.ts` holds the shared types (`Analysis`, `Recommendation`, `CheckReport`, `Io`) and `TnilError`, an error carrying its exit code.
 - tnil maps its options onto the pipeline's (`pipelineArgs`) and reads its `manifest.json` (stages, gaps, output paths); the pipeline writes into `<--out>/pipeline/`, and `coverage.md` there lists everything the run did not analyse.
 - `check` gets its collaborators through `CheckDeps`; only `src/cli.ts` imports the analysis and preview modules, lazily, so `help` and `--version` load none of them.
@@ -179,5 +179,5 @@ npm run typecheck
 npm test
 ```
 
-Tests use `node:test`. `tests/settings.test.ts` covers the LLM settings (precedence, roles per provider, the claude-code confirmation); `tests/check.test.ts` drives `check` with fake `CheckDeps` (the preview decision for every flag, `CI` and terminal combination, option validation, ordering, signals); `tests/cli.test.ts` covers dispatch, help and version.
+Tests use `node:test`. `tests/settings.test.ts` covers the LLM settings (precedence, roles per provider, the per-repository confirmations); `tests/check.test.ts` drives `check` with fake `CheckDeps` (the preview decision for every flag, `CI` and terminal combination, option validation, ordering, signals); `tests/cli.test.ts` covers dispatch, help and version.
 `tests/e2e.test.ts` spawns `bin/tnil.mjs` on a temporary git repository: two JSON runs must print identical bytes, and a `--preview --port 0` run must serve the page and exit 0 on SIGINT. It is skipped when `apps/depgraph/node_modules` is missing.
