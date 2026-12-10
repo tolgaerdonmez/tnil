@@ -188,6 +188,7 @@ test('a session: isolated options, tools through the bridge, hooks, cost from th
     assert.equal(o.effort, 'medium');
     assert.equal(o.fallbackModel, undefined, 'no fallback model: a run never bills a model it did not name');
     assert.equal(o.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
+    assert.equal(o.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE, '1', "no session-title requests on the user's plan");
     assert.equal(o.env.CLAUDE_AGENT_SDK_CLIENT_APP, 'tnil');
     assert.equal(o.env.CLAUDE_CODE_RETRY_WATCHDOG, undefined);
     assert.equal(o.maxBudgetUsd, undefined, 'the run accounts the stage budget itself, across all sessions');

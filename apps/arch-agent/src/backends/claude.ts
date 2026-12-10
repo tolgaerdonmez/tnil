@@ -184,8 +184,9 @@ export async function newClaudeSession(opts: ClaudeSessionOptions) {
     });
 
     const inbox = new Inbox();
-    // Claude Code's own environment, with the isolation flags; never its retry watchdog, which would wait out a plan limit.
-    const env: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_AGENT_SDK_CLIENT_APP: 'tnil' };
+    // Claude Code's own environment, with the isolation flags (the title one stops its extra session-naming requests);
+    // never its retry watchdog, which would wait out a plan limit.
+    const env: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1', CLAUDE_AGENT_SDK_CLIENT_APP: 'tnil' };
     delete env.CLAUDE_CODE_RETRY_WATCHDOG;
     const q = sdk.query({
         prompt: inbox,
