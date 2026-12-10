@@ -1,22 +1,26 @@
 /**
  * The Claude Agent SDK backend with a fake SDK: no process, no login, no plan usage. Checks the session facade, the
- * tool bridge (pi tools as in-process MCP tools, their tool_call hooks), cost from the SDK's running totals, and the
- * pause-and-ask before paid extra usage.
+ * tool bridge (pi tools as in-process MCP tools, their tool_call hooks), cost from the stream events and the SDK's running
+ * totals, and the pause-and-ask before paid extra usage.
  */
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { after, beforeEach, test } from 'node:test';
 import { Type } from 'typebox';
 import { z } from 'zod';
 import { checkClaudeModel, claudeModel, newClaudeSession, setClaudeSdk, usageDelta } from '../src/backends/claude.ts';
 import { collectTools, zodShape } from '../src/backends/tool-bridge.ts';
-import { ANSWER_FILE, askThroughDir, DECLINED, QUESTION_FILE, readRateLimit, setUsageGate, UsageGate } from '../src/backends/usage-gate.ts';
+import { ANSWER_FILE, ASK_DIR_ENV, askOnTerminal, askThroughDir, DECLINED, QUESTION_FILE, readRateLimit, setUsageGate, UsageGate, writeJsonAtomic } from '../src/backends/usage-gate.ts';
 import { newSession, modelRuntime } from '../src/session.ts';
 import { setRun, type RunState } from '../src/run-state.ts';
 
 const tmp = mkdtempSync(path.join(tmpdir(), 'arch-agent-claude-'));
+const TRACE = path.join(tmp, 'trace.jsonl');
+process.env.PIPELINE_TRACE_FILE = TRACE;
+delete process.env.PIPELINE_TRACE;
 after(() => { rmSync(tmp, { recursive: true, force: true }); setClaudeSdk(undefined); setUsageGate(undefined); });
 
 function newRun(budgetUsd = 5): RunState {
@@ -48,7 +52,7 @@ function testExtension(pi: any) {
     pi.registerProvider?.('ignored', {});
 }
 
-type Turn = (text: string, x: { call: (name: string, args: any) => Promise<any>; emit: (m: any) => void; spend: (model: string, u: Partial<Record<'in' | 'out' | 'cost', number>>) => void; interrupted: () => boolean; wait: (ms: number) => Promise<void> }) => Promise<void>;
+type Turn = (text: string, x: { call: (name: string, args: any) => Promise<any>; emit: (m: any) => void; spend: (model: string, u: Partial<Record<'in' | 'out' | 'cost', number>>) => void; interrupted: () => boolean; wait: (ms: number) => Promise<void>; exit: () => void }) => Promise<void>;
 
 /** A fake @anthropic-ai/claude-agent-sdk: query() runs `turns` in order, one per user message, with running usage totals. */
 function fakeSdk(turns: Turn[], seen: { options?: any; prompts: string[] } = { prompts: [] }) {
@@ -62,6 +66,7 @@ function fakeSdk(turns: Turn[], seen: { options?: any; prompts: string[] } = { p
             let wake = null as (() => void) | null;
             let done = false;
             let interrupted = false;
+            let exiting = false;
             const totals: Record<string, any> = {};
             const emit = (m: any) => { out.push(m); wake?.(); };
             (async () => {
@@ -85,11 +90,13 @@ function fakeSdk(turns: Turn[], seen: { options?: any; prompts: string[] } = { p
                         },
                         interrupted: () => interrupted,
                         wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+                        exit: () => { exiting = true; },
                     });
                     emit({ type: 'assistant', message: { id: 'm' + k, content: [{ type: 'text', text: 'reply ' + k }] } });
                     emit(interrupted
                         ? { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [], num_turns: 1, modelUsage: structuredClone(totals) }
                         : { type: 'result', subtype: 'success', is_error: false, result: 'reply ' + k, num_turns: 1, modelUsage: structuredClone(totals) });
+                    if (exiting) break;
                 }
                 done = true;
                 wake?.();
@@ -185,6 +192,7 @@ test('a session: isolated options, tools through the bridge, hooks, cost from th
     assert.equal(o.env.CLAUDE_CODE_RETRY_WATCHDOG, undefined);
     assert.equal(o.maxBudgetUsd, undefined, 'the run accounts the stage budget itself, across all sessions');
     assert.equal(o.maxTurns, undefined);
+    assert.equal(o.includePartialMessages, true, 'the final usage of each request comes with its stream events');
     assert.deepEqual(seen.prompts, ['first', 'second']);
 
     assert.deepEqual(calls.map((c) => [c.tool, c.args, c.session]), [['echo', { text: 'hi' }, s.sessionId]], 'the hook kept shout from running');
@@ -213,37 +221,71 @@ test('the stage budget stops the run like a pi session', async () => {
     s.dispose();
 });
 
-/** An assistant message as the SDK streams it: one per content block, each with the request's usage. */
-const request = (id: string, usage: Record<string, number>) => ({ type: 'assistant', message: { id, model: 'claude-haiku-5-5', content: [], usage } });
+/**
+ * One model request as the SDK streams it: message_start with the input and a first output token, an assistant message
+ * per content block (its usage not final), then message_delta with the final output tokens.
+ */
+async function request(x: Parameters<Turn>[1], id: string, o: { input: number; output?: number; tools?: string[]; model?: string }) {
+    const model = o.model ?? 'claude-haiku-5-5';
+    const usage = { input_tokens: o.input, output_tokens: 1 };
+    x.emit({ type: 'stream_event', event: { type: 'message_start', message: { id, model, usage } } });
+    await x.wait(5);
+    for (const name of o.tools ?? []) x.emit({ type: 'assistant', message: { id, model, content: [{ type: 'tool_use', name: `mcp__tnil__${name}` }], usage } });
+    x.emit({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: o.tools ? 'tool_use' : 'end_turn' }, usage: { input_tokens: null, output_tokens: o.output ?? 1 } } });
+}
 
-test('each request counts when its assistant message arrives; the result adds only what was not counted', async () => {
+const open = (tools: string[] = [], extension: (pi: any) => void = testExtension) =>
+    newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools, extensions: [extension] });
+
+test('each request counts when it ends; the result adds only what was not counted, whatever it calls the model', async () => {
     const run = newRun();
-    let midTurn: number[] = [];
+    let midTurn: number[][] = [];
     setClaudeSdk(fakeSdk([async (_t, x) => {
-        x.emit(request('r1', { input_tokens: 1000, output_tokens: 10 }));
-        x.emit(request('r1', { input_tokens: 1000, output_tokens: 10 }));
-        x.emit(request('r2', { input_tokens: 2000, output_tokens: 20 }));
+        await request(x, 'r1', { input: 1000, output: 100, model: 'claude-haiku-5-5-20261001' });
+        await request(x, 'r2', { input: 2000, output: 200, model: 'claude-haiku-5-5-20261001' });
         await x.wait(20);
-        midTurn = run.llmCalls.map((c) => c.input);
+        midTurn = run.llmCalls.map((c) => [c.input, c.output]);
         x.spend('claude-haiku-5-5', { in: 3000, out: 500, cost: 0.01 });
+    }, async (_t, x) => {
+        await request(x, 'r3', { input: 100, output: 10 });
+        x.spend('claude-haiku-5-5', { in: 100, out: 10, cost: 0.001 });
     }]));
-    const s = await newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: [], extensions: [testExtension] });
+    const s = await open();
     await s.prompt('go');
-    s.dispose();
-    assert.deepEqual(midTurn, [1000, 2000]);
     const sum = (k: 'input' | 'output' | 'cost') => run.llmCalls.reduce((t, c) => t + c[k], 0);
+    assert.deepEqual(midTurn, [[1000, 100], [2000, 200]]);
     assert.deepEqual([sum('input'), sum('output'), +sum('cost').toFixed(6)], [3000, 500, 0.01]);
+    await s.prompt('more');
+    s.dispose();
+    assert.deepEqual([sum('input'), sum('output'), +sum('cost').toFixed(6)], [3100, 510, 0.011]);
 });
 
-test('the stage budget reached mid-turn interrupts every running session, and none starts another turn', async () => {
+test("each request's trace record names its own tool calls and lasts as long as the request", async () => {
+    const run = newRun();
+    setClaudeSdk(fakeSdk([async (_t, x) => {
+        await request(x, 'r1', { input: 10, tools: ['echo'] });
+        await x.wait(5);
+        await request(x, 'r2', { input: 10, tools: ['shout'] });
+    }]));
+    const s = await open();
+    run.sessions.set(s.sessionId, { agent: 'reviewer:trace' });
+    await s.prompt('go');
+    s.dispose();
+    const records = readFileSync(TRACE, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.agent === 'reviewer:trace' && e.action === 'llm.call');
+    const ended = records.filter((e) => e.kind !== 'start');
+    assert.deepEqual(ended.map((e) => e.result.tool_calls), [['echo'], ['shout']]);
+    assert.ok(ended.every((e) => e.kind === 'end' && e.duration_ms > 0), JSON.stringify(ended));
+    assert.equal(records.filter((e) => e.kind === 'start').length, ended.length);
+});
+
+test('the stage budget reached mid-turn by output tokens interrupts every running session, and none starts another turn', async () => {
     const run = newRun(0.001);
     let stopped = 0;
     const untilInterrupted: Turn = async (_t, x) => { for (let i = 0; i < 200 && !x.interrupted(); i++) await x.wait(5); if (x.interrupted()) stopped++; };
     const seenA = { prompts: [] as string[] }, seenB = { prompts: [] as string[] };
-    const open = () => newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: [], extensions: [testExtension] });
     setClaudeSdk(fakeSdk([untilInterrupted], seenB));
     const b = await open();
-    setClaudeSdk(fakeSdk([async (t, x) => { x.emit(request('r1', { input_tokens: 10000 })); await untilInterrupted(t, x); }], seenA));
+    setClaudeSdk(fakeSdk([async (t, x) => { await request(x, 'r1', { input: 10, output: 5000 }); await untilInterrupted(t, x); }], seenA));
     const a = await open();
     await Promise.all([b.prompt('b1'), a.prompt('a1')]);
     assert.equal(stopped, 2);
@@ -252,6 +294,78 @@ test('the stage budget reached mid-turn interrupts every running session, and no
     await b.prompt('b2');
     a.dispose(); b.dispose();
     assert.deepEqual([seenA.prompts, seenB.prompts], [['a1'], ['b1']]);
+});
+
+for (const answer of [true, false]) {
+    test(`a session paused inside a tool call ${answer ? 'resumes' : 'returns'} only after the tool has finished`, async () => {
+        newRun();
+        setUsageGate(new UsageGate(async () => answer, () => {}));
+        const order: string[] = [];
+        const slow = (pi: any) => pi.registerTool({
+            name: 'slow', label: 'Slow', description: 'Takes a while.', parameters: Type.Object({}),
+            execute: async () => { await new Promise((r) => setTimeout(r, 40)); order.push('tool finished'); return { content: [] }; },
+        });
+        setClaudeSdk(fakeSdk([
+            async (_t, x) => { void x.call('slow', {}); await x.wait(5); x.emit({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', isUsingOverage: true } }); await x.wait(5); },
+            async () => { order.push('resumed'); },
+        ]));
+        const s = await open(['slow'], slow);
+        await s.prompt('go');
+        order.push('returned');
+        s.dispose();
+        assert.deepEqual(order, answer ? ['tool finished', 'resumed', 'returned'] : ['tool finished', 'returned']);
+    });
+}
+
+test('a prompt after the Claude Code process has ended fails instead of waiting forever', { timeout: 5000 }, async () => {
+    newRun();
+    setClaudeSdk(fakeSdk([async (_t, x) => x.exit()]));
+    const s = await open();
+    await s.prompt('first');
+    await new Promise((r) => setTimeout(r, 10));
+    await assert.rejects(s.prompt('second'), /session ended/);
+    s.dispose();
+});
+
+test('a no to extra usage given to an earlier stage of the tnil run: a later process sends nothing', async () => {
+    const run = newRun();
+    const dir = path.join(tmp, 'declined');
+    writeJsonAtomic(path.join(dir, ANSWER_FILE), { continue: false });
+    const seen = { prompts: [] as string[] };
+    setClaudeSdk(fakeSdk([], seen));
+    process.env[ASK_DIR_ENV] = dir;
+    try {
+        setUsageGate(undefined);
+        const s = await open();
+        await s.prompt('go');
+        s.dispose();
+    } finally { delete process.env[ASK_DIR_ENV]; }
+    assert.deepEqual(seen.prompts, []);
+    assert.equal(run.budgetExceeded, DECLINED);
+});
+
+test('the terminal question: y is yes; Ctrl-D and Ctrl-C are no, and Ctrl-C still interrupts', { timeout: 5000 }, async () => {
+    const terminal = () => {
+        const input = new PassThrough(), output = Object.assign(new PassThrough(), { isTTY: true });
+        output.resume();
+        return { input, answer: askOnTerminal('continue?', input, output) };
+    };
+    const yes = terminal();
+    yes.input.write('y\r');
+    assert.equal(await yes.answer, true);
+    const eof = terminal();
+    eof.input.write('\x04');
+    assert.equal(await eof.answer, false);
+    let interrupts = 0;
+    const onInterrupt = () => { interrupts++; };
+    process.on('SIGINT', onInterrupt);
+    try {
+        const ctrlC = terminal();
+        ctrlC.input.write('\x03');
+        assert.equal(await ctrlC.answer, false);
+        for (let i = 0; i < 100 && !interrupts; i++) await new Promise((r) => setTimeout(r, 5));
+    } finally { process.off('SIGINT', onInterrupt); }
+    assert.equal(interrupts, 1);
 });
 
 test('rate-limit events: extra usage next, the plan limit reached, or nothing', () => {
@@ -322,7 +436,6 @@ test('under tnil the question goes through the ask directory; the answer holds f
     const pending = askThroughDir(dir, 'continue?', 10);
     for (let i = 0; i < 100 && !readQuestion(dir); i++) await new Promise((r) => setTimeout(r, 10));
     assert.equal(readQuestion(dir)?.question, 'continue?');
-    const { writeJsonAtomic } = await import('../src/backends/usage-gate.ts');
     writeJsonAtomic(path.join(dir, ANSWER_FILE), { continue: true });
     assert.equal(await pending, true);
     assert.equal(await askThroughDir(dir, 'again?', 10), true, 'answered already in this tnil run');

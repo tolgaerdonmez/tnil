@@ -10,7 +10,7 @@
  * The question goes to whoever can answer it:
  * - under tnil (TNIL_ASK_DIR set), tnil owns the terminal: the stage writes `extra-usage.question.json` into that
  *   directory and waits for `extra-usage.answer.json`; tnil asks on its terminal, or answers no without one. The answer
- *   holds for the rest of the tnil run, so later stages do not ask again.
+ *   holds for the rest of the tnil run, so later stages do not ask again, and after a no they send nothing.
  * - run directly on a terminal, the stage asks on stdin/stderr;
  * - otherwise the answer is no.
  */
@@ -48,18 +48,21 @@ export async function askThroughDir(dir: string, question: string, pollMs = 500)
     return readAnswer(answer);
 }
 
-/** Asks on this process's terminal: y or yes continues, anything else stops. */
-export function askOnTerminal(question: string): Promise<boolean> {
+/** A yes/no question on the terminal: y or yes is yes; anything else, Ctrl-D and Ctrl-C (which still interrupts) are no. */
+export function askOnTerminal(question: string, input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stderr): Promise<boolean> {
     return new Promise((resolve) => {
-        const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-        rl.question(`${question} [y/N] `, (a) => { rl.close(); resolve(/^y(es)?$/i.test(a.trim())); });
+        const rl = readline.createInterface({ input, output });
+        let yes = false;
+        rl.on('close', () => resolve(yes));
+        rl.on('SIGINT', () => { rl.close(); process.kill(process.pid, 'SIGINT'); });
+        rl.question(`${question} [y/N] `, (a) => { yes = /^y(es)?$/i.test(a.trim()); rl.close(); });
     });
 }
 
 export function defaultAsker(env: Record<string, string | undefined> = process.env): Asker {
     const dir = env[ASK_DIR_ENV];
     if (dir) return (q) => askThroughDir(dir, q);
-    if (process.stdin.isTTY && process.stderr.isTTY) return askOnTerminal;
+    if (process.stdin.isTTY && process.stderr.isTTY) return (q) => askOnTerminal(q);
     return async () => false;
 }
 
@@ -83,11 +86,13 @@ export interface Interruptible { interrupt(): unknown }
 type State = 'open' | 'asking' | 'continue' | 'declined';
 
 export class UsageGate {
-    private state: State = 'open';
+    private state: State;
     private decision: Promise<boolean> | null = null;
     readonly sessions = new Set<Interruptible>();
 
-    constructor(private readonly ask: Asker, private readonly log: (line: string) => void = (l) => console.log(l)) {}
+    constructor(private readonly ask: Asker, private readonly log: (line: string) => void = (l) => console.log(l), declined = false) {
+        this.state = declined ? 'declined' : 'open';
+    }
 
     get declined(): boolean { return this.state === 'declined'; }
     get asking(): boolean { return this.state === 'asking'; }
@@ -123,9 +128,17 @@ export class UsageGate {
 
 let gate: UsageGate | undefined;
 
+/** Whether an earlier stage of this tnil run was told no. */
+function declinedEarlier(env: Record<string, string | undefined>): boolean {
+    const dir = env[ASK_DIR_ENV];
+    if (!dir) return false;
+    const answer = path.join(dir, ANSWER_FILE);
+    return existsSync(answer) && !readAnswer(answer);
+}
+
 /** The process's gate. */
 export function usageGate(): UsageGate {
-    return (gate ??= new UsageGate(defaultAsker()));
+    return (gate ??= new UsageGate(defaultAsker(), undefined, declinedEarlier(process.env)));
 }
 
 /** Replaces the process's gate (tests). */

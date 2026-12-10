@@ -3,7 +3,7 @@
 **tnil tells you what to fix first in a large codebase.**
 One command, `tnil check`, analyses a git checkout and prints a short ranked list of problems, each with the file and line, why it ranks and what to do.
 Every finding opens on its place in the dependency graph and on the lines of code behind it.
-The default run is deterministic: no LLM, no key, no network, and two runs on the same commit print identical bytes.
+With `--no-llm` the run is deterministic: no LLM, no key, no network, and two runs on the same commit print identical bytes. Without it, LLM reviewers add their findings when their prerequisites are there ([LLM stages](apps/tnil/README.md)).
 
 ![The tnil graph view: Fix first item 1 selected, its file highlighted in the module graph, the lines of code and what to do on the right](docs/images/fix-first-graph.jpg)
 
@@ -113,12 +113,12 @@ The signals were designed after reading this set, so the recall is optimistic.
 
 | Run | LLM cost | Time |
 | --- | ---: | ---: |
-| `tnil check` (default, no LLM) | $0 | – |
+| `tnil check --no-llm` | $0 | – |
 | arch-agent reviewers on three Artemis modules | $0.08 to $0.09 | about 2 min |
 | Reference swarm on the Artemis server | $0.37 | 10 min |
 | Full Artemis server run: linters, graph, 68 reviewer units and the reference swarm ([the replay above](apps/pipeline-replay/README.md)) | $1.61 | 24 min |
 
-**Robustness.** The default run is deterministic: `tnil check --json` prints identical bytes on two runs of the same commit, and the end-to-end test checks it ([tnil](apps/tnil/README.md)).
+**Robustness.** The run without an LLM is deterministic: `tnil check --no-llm --json` prints identical bytes on two runs of the same commit, and the end-to-end test checks it ([tnil](apps/tnil/README.md)).
 
 ## Repository layout
 

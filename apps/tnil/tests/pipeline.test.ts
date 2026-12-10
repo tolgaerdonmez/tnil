@@ -232,7 +232,7 @@ test("a repository's .tnil that selects claude-code needs the user's yes once", 
     const w1: string[] = [];
     await llmSettings(t, options({ directory: clone, llm: {} }), w1);
     assert.match(w1[0], /selects claude-code, which was not confirmed \(no terminal to ask on\), so the LLM stages use openrouter/);
-    assert.equal(isTrusted(t.root), false);
+    assert.equal(isTrusted(t.root, 'claude-code'), false);
     // A no keeps it out too, and is not remembered.
     const w2: string[] = [];
     await llmSettings(t, options({ directory: clone, llm: {}, confirm: async (q) => { asked.push(q); return false; } }), w2);
@@ -245,7 +245,7 @@ test("a repository's .tnil that selects claude-code needs the user's yes once", 
     await llmSettings(t, options({ directory: clone, llm: {}, log: (l) => logs.push(l), confirm: async (q) => { asked.push(q); return true; } }), w3);
     assert.ok(!w3.some((w) => /not confirmed/.test(w)));
     assert.match(logs.join('\n'), /claude-code allowed for/);
-    assert.equal(isTrusted(t.root), true);
+    assert.equal(isTrusted(t.root, 'claude-code'), true);
     await llmSettings(t, options({ directory: clone, llm: {}, confirm: async (q) => { asked.push(q); return true; } }), []);
     assert.equal(asked.length, 2);
     // The flag selects it too: no question at all.
@@ -259,7 +259,23 @@ test("a repository's .tnil that selects claude-code needs the user's yes once", 
     assert.equal(asked.length, 2);
     // One role by flag selects it too: without a terminal the run stays on claude-code, with no mismatch error.
     await assert.rejects(llmSettings(t2, options({ directory: other, llm: { roleModels: { synthesizer: 'claude-code/claude-opus-5-5' } } }), []), /rule registry/);
-    assert.equal(isTrusted(t2.root), false);
+    assert.equal(isTrusted(t2.root, 'claude-code'), false);
+});
+
+test("a repository's .tnil that names a model outside OpenRouter needs the user's yes too", { skip }, async () => {
+    const clone = path.join(tmp, 'api-repo');
+    execFileSync('git', ['clone', '-q', repo, clone]);
+    mkdirSync(path.join(clone, '.tnil'), { recursive: true });
+    writeFileSync(path.join(clone, '.tnil', 'config.yml'), 'version: 1\nllm:\n  model: anthropic/claude-opus-5-5\n  budgetUsd: 500\n');
+    const t = await resolveTarget({ directory: clone });
+    const refused: string[] = [];
+    await llmSettings(t, options({ directory: clone, llm: {} }), refused);
+    assert.match(refused[0], /selects anthropic, which was not confirmed \(no terminal to ask on\), so the LLM stages use openrouter/);
+    const asked: string[] = [];
+    await llmSettings(t, options({ directory: clone, llm: {}, confirm: async (q) => { asked.push(q); return true; } }), []);
+    assert.match(asked[0], /selects the anthropic provider \(anthropic\/claude-opus-5-5\)/);
+    assert.equal(isTrusted(t.root, 'anthropic'), true);
+    assert.equal(isTrusted(t.root, 'claude-code'), false);
 });
 
 test("the stages' question about paid extra usage: asked on tnil's terminal, no without one", async () => {

@@ -17,7 +17,7 @@ import type { Graph } from '../../../depgraph/src/types.ts';
 import { TnilError, type Analysis, type AnalysisOptions, type StageInfo } from '../contract.ts';
 import { toRecommendations } from './recommend.ts';
 import { ANSWER_FILE, ASK_DIR_ENV, QUESTION_FILE, writeJsonAtomic } from '../../../arch-agent/src/backends/usage-gate.ts';
-import { describeLlm, isTrusted, providerOf, resolveLlm, ROLES, trust, userConfigFile, withoutClaude, type LlmConfig, type LlmSettings } from './settings.ts';
+import { describeLlm, isTrusted, providerOf, resolveLlm, ROLES, trust, userConfigFile, withoutUnconfirmed, type LlmConfig, type LlmSettings } from './settings.ts';
 
 /** Root of this repository, from apps/tnil/src/analysis/. */
 export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..', '..');
@@ -239,20 +239,26 @@ async function llmConfigs(t: Resolved): Promise<{ repo: LlmConfig; user: LlmConf
 
 /**
  * The LLM settings of the run (analysis/settings.ts), or null when the stages do not run. A repository whose .tnil alone
- * selects claude-code needs the user's yes once (remembered per repository); without it the repository's claude-code
- * choice is left out. Missing prerequisites skip stages that were on by default and are an error when asked for.
+ * selects claude-code or a model outside OpenRouter needs the user's yes once (remembered per repository and provider);
+ * without it those choices are left out. Missing prerequisites skip stages that were on by default and are an error when asked for.
  */
 export async function llmSettings(t: Resolved, o: AnalysisOptions, warnings: string[]): Promise<LlmSettings | null> {
     const { repo, user } = await llmConfigs(t);
     let s = resolveLlm(o.llm, repo, user);
-    if (s.needsTrust && !isTrusted(t.root)) {
-        const question = `tnil: ${t.configDir ? path.relative(t.root, t.configDir) || '.tnil' : '.tnil'}/config.yml of ${t.name} selects the claude-code provider, which runs on the Claude Code login of this machine (your Claude plan's usage). Allow it for ${t.root}?`;
+    if (s.needsTrust && !isTrusted(t.root, s.provider)) {
+        const { provider } = s;
+        const claude = provider === 'claude-code';
+        const wanted = [...new Set(ROLES.filter((r) => s.sources.models[r] === 'repo').map((r) => s.models[r]))].join(', ');
+        const what = claude
+            ? 'selects the claude-code provider, which runs on the Claude Code login of this machine (your Claude plan\'s usage)'
+            : `selects the ${provider} provider (${wanted}), which sends the code there on your own ${provider} credential`;
+        const question = `tnil: ${t.configDir ? path.relative(t.root, t.configDir) || '.tnil' : '.tnil'}/config.yml of ${t.name} ${what}. Allow it for ${t.root}?`;
         if (o.confirm && await o.confirm(question).catch(() => false)) {
-            trust(t.root);
-            o.log(`tnil: claude-code allowed for ${t.root}; tnil will not ask again for this repository`);
+            trust(t.root, provider);
+            o.log(`tnil: ${provider} allowed for ${t.root}; tnil will not ask again for this repository`);
         } else {
-            s = resolveLlm(o.llm, withoutClaude(repo), user);
-            warnings.push(`the repository's .tnil selects claude-code, which was not confirmed${o.confirm ? '' : ' (no terminal to ask on)'}, so the LLM stages use ${s.provider}; pass --ai-provider claude-code to use it`);
+            s = resolveLlm(o.llm, withoutUnconfirmed(repo), user);
+            warnings.push(`the repository's .tnil selects ${provider}, which was not confirmed${o.confirm ? '' : ' (no terminal to ask on)'}, so the LLM stages use ${s.provider}; pass ${claude ? '--ai-provider claude-code' : `--model ${wanted.split(', ')[0]}`} to use it`);
         }
     }
     for (const n of s.notes) o.log(`tnil: note: ${n}`);

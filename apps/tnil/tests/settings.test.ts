@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { initConfigYaml, loadLlmFile } from '../../depgraph/src/config.ts';
-import { describeLlm, isTrusted, PROVIDER_DEFAULTS, resolveLlm, ROLES, trust, withoutClaude, type LlmConfig } from '../src/analysis/settings.ts';
+import { describeLlm, isTrusted, PROVIDER_DEFAULTS, providerOf, resolveLlm, ROLES, trust, withoutUnconfirmed, type LlmConfig } from '../src/analysis/settings.ts';
 import { TnilError } from '../src/contract.ts';
 
 const tmp = mkdtempSync(path.join(tmpdir(), 'tnil-settings-'));
@@ -84,8 +84,8 @@ test("only the repository's file selecting claude-code needs the user's confirma
 
 test("without the confirmation the repository's claude-code choices are dropped, its other keys kept", () => {
     const repo = { provider: 'claude-code' as const, model: S, models: { synthesizer: O, reducer: 'openrouter-env/openai/gpt-6-sol' }, budgetUsd: 2, reference: true };
-    assert.deepEqual(withoutClaude(repo), { reference: true, models: { reducer: 'openrouter-env/openai/gpt-6-sol' } });
-    const s = resolveLlm({}, withoutClaude(repo));
+    assert.deepEqual(withoutUnconfirmed(repo), { reference: true, models: { reducer: 'openrouter-env/openai/gpt-6-sol' } });
+    const s = resolveLlm({}, withoutUnconfirmed(repo));
     assert.equal(s.provider, 'openrouter');
     assert.equal(s.needsTrust, false);
     assert.equal(s.models.reducer, 'openrouter-env/openai/gpt-6-sol');
@@ -133,14 +133,50 @@ test("every key of the generated config template's llm: section takes effect", (
     assert.deepEqual(resolveLlm({}, llm).notes, []);
 });
 
-test('the confirmation is remembered per repository root', () => {
+const API = 'anthropic/claude-opus-5-5';
+
+test('only openrouter-env/ is openrouter; every other model is its own provider and reported as such', () => {
+    assert.deepEqual([LUNA, O, API, 'openrouter/openai/gpt-6-luna', 'anthropic-env/claude-haiku-5-5'].map(providerOf), ['openrouter', 'claude-code', 'anthropic', 'pi-openrouter', 'anthropic-env']);
+    const s = resolveLlm({ model: API });
+    assert.equal(s.provider, 'anthropic');
+    assert.equal(s.budgetUsd, 1);
+    assert.match(describeLlm(s), /^anthropic \(anthropic\/claude-opus-5-5\)/);
+    const openrouter = resolveLlm({ provider: 'openrouter' }, { model: API, models: { reviewer: 'openrouter/x/y' } });
+    assert.deepEqual(Object.values(openrouter.models), ROLES.map(() => LUNA));
+    assert.equal(openrouter.needsTrust, false);
+    assert.equal(openrouter.notes.length, 2);
+});
+
+test("a model outside OpenRouter that only the repository's file names needs the user's confirmation", () => {
+    assert.equal(resolveLlm({}, { model: API }).needsTrust, true);
+    assert.equal(resolveLlm({}, { model: 'openrouter/openai/gpt-6-luna' }).needsTrust, true);
+    assert.equal(resolveLlm({}, { models: { reviewer: API } }, { model: 'anthropic/claude-haiku-5-5' }).needsTrust, true, 'one role, on the provider you use');
+    assert.equal(resolveLlm({}, { model: API }, { model: API }).needsTrust, false, 'your own config names it');
+    assert.equal(resolveLlm({}, { model: API }, { models: { reviewer: API } }).needsTrust, false);
+    assert.equal(resolveLlm({ model: API }, { model: API }).needsTrust, false, 'the flag names it');
+    assert.equal(resolveLlm({}, {}, { model: API }).needsTrust, false, 'your own config alone');
+    assert.equal(resolveLlm({}, { models: { reviewer: API } }).needsTrust, false, 'not used on openrouter');
+    assert.equal(resolveLlm({}, { model: 'openrouter-env/openai/gpt-6-sol' }).needsTrust, false);
+    assert.equal(resolveLlm({ llm: false }, { model: API }).needsTrust, false);
+});
+
+test('without that confirmation the run falls back to the Luna default and its budget', () => {
+    const s = resolveLlm({}, withoutUnconfirmed({ model: API, models: { mapper: 'google/gemini' }, budgetUsd: 500 }));
+    assert.deepEqual([s.provider, s.budgetUsd, s.needsTrust], ['openrouter', 1, false]);
+    assert.deepEqual(Object.values(s.models), ROLES.map(() => LUNA));
+    assert.deepEqual(withoutUnconfirmed({ provider: 'openrouter', budgetUsd: 3, models: { reviewer: API } }), { provider: 'openrouter', budgetUsd: 3 });
+});
+
+test('the confirmation is remembered per repository root and provider', () => {
     const dir = path.join(tmp, 'config');
-    assert.equal(isTrusted('/src/a', dir), false);
-    trust('/src/a', dir);
-    assert.equal(isTrusted('/src/a', dir), true);
-    assert.equal(isTrusted('/src/b', dir), false);
-    trust('/src/b', dir);
-    assert.equal(isTrusted('/src/a', dir), true);
+    assert.equal(isTrusted('/src/a', 'claude-code', dir), false);
+    trust('/src/a', 'claude-code', dir);
+    assert.equal(isTrusted('/src/a', 'claude-code', dir), true);
+    assert.equal(isTrusted('/src/a', 'anthropic', dir), false);
+    assert.equal(isTrusted('/src/b', 'claude-code', dir), false);
+    trust('/src/b', 'anthropic', dir);
+    assert.equal(isTrusted('/src/a', 'claude-code', dir), true);
+    assert.equal(isTrusted('/src/b', 'anthropic', dir), true);
 });
 
 test('the progress line names the provider, the models in use and the budget', () => {

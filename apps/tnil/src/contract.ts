@@ -1,4 +1,4 @@
-import type { LlmFlags, Provider, Role } from './analysis/settings.ts';
+import type { LlmFlags, Role } from './analysis/settings.ts';
 
 export type Kind = 'hotspot' | 'boundary' | 'cycle' | 'coupling' | 'drift' | 'agent';
 export type Source = 'static' | 'rule-check' | 'review' | 'agent-discovered' | 'reference';
@@ -46,7 +46,7 @@ export interface Analysis {
     /** Directory with index.html, or null when built without the viewer. */
     viewerDir: string | null;
     /** How the LLM stages ran, or null when they did not run (--no-llm, or skipped for a missing prerequisite). */
-    llm: { provider: Provider; models: Record<Role, string>; budgetUsd: number; maxParallelSubagents: number | null; reference: boolean } | null;
+    llm: { provider: string; models: Record<Role, string>; budgetUsd: number; maxParallelSubagents: number | null; reference: boolean } | null;
 }
 
 export interface AnalysisOptions {

@@ -11,9 +11,9 @@
  * A budget is money of one provider (claude-code: an estimate against the plan), so a config's `budgetUsd` counts only
  * when the run uses the provider that config selects (or, selecting none, inherits from below it).
  *
- * A repository's file alone must not put a run on the Claude plan of whoever runs tnil: when only the repository's
- * file selects claude-code, tnil asks once per repository on the terminal (and remembers a yes), or, with no terminal,
- * ignores the repository's provider and claude-code models.
+ * A repository's file alone must not put a run on the Claude plan or another credential of whoever runs tnil: when only
+ * the repository's file selects claude-code, or names a model of a provider other than OpenRouter, tnil asks once per
+ * repository and provider on the terminal (and remembers a yes), or, with no terminal, ignores those choices.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -23,6 +23,7 @@ import { TnilError } from '../contract.ts';
 export const ROLES = ['reviewer', 'orchestrator', 'mapper', 'reducer', 'assigner', 'finder', 'synthesizer'] as const;
 export type Role = typeof ROLES[number];
 export const PROVIDERS = ['openrouter', 'claude-code'] as const;
+/** A provider tnil has defaults for, selectable by name; a model id may name any other. */
 export type Provider = typeof PROVIDERS[number];
 
 /** The default model of the openrouter provider (and of every role under it). */
@@ -63,27 +64,34 @@ export interface LlmSettings {
     /** The run asked for the LLM stages (a flag or a config key), so missing prerequisites are errors, not a skip. */
     explicit: boolean;
     reference: boolean;
-    provider: Provider;
+    provider: string;
     models: Record<Role, string>;
     budgetUsd: number;
     maxParallelSubagents: number | null;
     sources: { provider: Source; models: Record<Role, Source>; budgetUsd: Source; maxParallelSubagents: Source; enabled: Source; reference: Source };
-    /** True when only the repository's file selects claude-code: the run may use it only after the user's confirmation. */
+    /** True when only the repository's file picks claude-code or a model outside OpenRouter: the run may use it only after the user's confirmation. */
     needsTrust: boolean;
     notes: string[];
 }
 
-/** The provider a model id belongs to: claude-code/... runs on the Claude Agent SDK, anything else on pi. */
-export const providerOf = (model: string): Provider => (model.startsWith('claude-code/') ? 'claude-code' : 'openrouter');
+/**
+ * The provider a model id belongs to: openrouter-env/... is openrouter, anything else the provider its id starts with
+ * (claude-code runs on the Claude Agent SDK, the rest on pi). pi's own `openrouter`, with pi's stored key, is kept apart.
+ */
+export function providerOf(model: string): string {
+    const prefix = model.split('/')[0];
+    if (prefix === 'openrouter-env') return 'openrouter';
+    return prefix === 'openrouter' ? 'pi-openrouter' : prefix;
+}
 
-const selectedProvider = (c: LlmConfig): Provider | undefined => c.provider ?? (c.model ? providerOf(c.model) : undefined);
+const selectedProvider = (c: LlmConfig): string | undefined => c.provider ?? (c.model ? providerOf(c.model) : undefined);
 
 /** Resolves the settings from the flags, the repository's `llm:` and the user's `llm:`. */
 export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfig = {}): LlmSettings {
     const notes: string[] = [];
     const layers: [Source, LlmConfig][] = [['repo', repo], ['user', user]];
 
-    let provider: Provider = 'openrouter', providerSource: Source = 'default';
+    let provider = 'openrouter', providerSource: Source = 'default';
     if (flags.provider) [provider, providerSource] = [flags.provider, 'flag'];
     else if (flags.model) [provider, providerSource] = [providerOf(flags.model), 'flag'];
     else {
@@ -95,9 +103,10 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
 
     const roleFlags = Object.entries(flags.roleModels ?? {});
     for (const [role, m] of roleFlags) {
-        if (providerOf(m) !== provider) throw new TnilError(`--role-model ${role}=${m} does not run on the ${provider} provider, which this run uses; all roles share one provider, so pass --ai-provider ${providerOf(m)} or a ${provider} model`, 2);
+        if (providerOf(m) !== provider) throw new TnilError(`--role-model ${role}=${m} does not run on the ${provider} provider, which this run uses; all roles share one provider, so use a ${provider} model or switch every role with --model`, 2);
     }
 
+    const defaults = PROVIDER_DEFAULTS[provider as Provider] ?? PROVIDER_DEFAULTS.openrouter;
     const models = {} as Record<Role, string>;
     const modelSources = {} as Record<Role, Source>;
     const skipped = new Set<string>();
@@ -114,7 +123,7 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
             picked = [src, m];
             break;
         }
-        [modelSources[role], models[role]] = picked ?? ['default', PROVIDER_DEFAULTS[provider].models[role]];
+        [modelSources[role], models[role]] = picked ?? ['default', defaults.models[role]];
     }
     for (const s of skipped) notes.push(`${s} is not used: the provider is ${provider}`);
 
@@ -126,7 +135,7 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
     const configBudget = layers.find(([, c], i) => c.budgetUsd !== undefined && (layers.slice(i).map(([, l]) => selectedProvider(l)).find(Boolean) ?? 'openrouter') === provider);
     const [budgetUsd, budgetSource]: [number, Source] = flags.budgetUsd !== undefined ? [flags.budgetUsd, 'flag']
         : configBudget ? [configBudget[1].budgetUsd!, configBudget[0]]
-            : [PROVIDER_DEFAULTS[provider].budgetUsd, 'default'];
+            : [defaults.budgetUsd, 'default'];
     const [maxParallel, parallelSource] = first<number | null>(flags.maxParallelSubagents, 'maxParallelSubagents', null);
     const asked = !!(flags.reference || flags.provider || flags.model || roleFlags.length);
     const [enabled, enabledSource] = first<boolean>(flags.llm ?? (asked ? true : undefined), 'enabled', true);
@@ -136,9 +145,11 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
         reference = false;
     }
     const explicit = enabled && enabledSource !== 'default';
-    const ownModels = [user.model, ...Object.values(user.models ?? {}), ...Object.values(flags.roleModels ?? {})];
-    const userSelectsClaude = user.provider === 'claude-code' || ownModels.some((m) => !!m && providerOf(m) === 'claude-code');
-    const needsTrust = enabled && provider === 'claude-code' && providerSource === 'repo' && !userSelectsClaude;
+    const ownModels = [flags.model, ...Object.values(flags.roleModels ?? {}), user.model, ...Object.values(user.models ?? {})].filter((m) => m !== undefined);
+    const userSelectsClaude = user.provider === 'claude-code' || ownModels.some((m) => providerOf(m) === 'claude-code');
+    const needsTrust = enabled && (provider === 'claude-code'
+        ? providerSource === 'repo' && !userSelectsClaude
+        : provider !== 'openrouter' && ROLES.some((r) => modelSources[r] === 'repo' && !ownModels.includes(models[r])));
     return {
         enabled, explicit, reference, provider, models, budgetUsd, maxParallelSubagents: maxParallel,
         sources: { provider: providerSource, models: modelSources, budgetUsd: budgetSource, maxParallelSubagents: parallelSource, enabled: enabledSource, reference: referenceSource },
@@ -146,15 +157,20 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
     };
 }
 
-/** The repository's `llm:` without claude-code and the budget meant for it: what is left when that choice is not confirmed. */
-export function withoutClaude(repo: LlmConfig): LlmConfig {
-    const models = Object.fromEntries(Object.entries(repo.models ?? {}).filter(([, m]) => m && providerOf(m) !== 'claude-code'));
-    const { provider, model, models: _m, budgetUsd: _b, ...rest } = repo;
+/**
+ * What is left of the repository's `llm:` when its choice is not confirmed: no claude-code and no model outside
+ * OpenRouter, nor the budget meant for them.
+ */
+export function withoutUnconfirmed(repo: LlmConfig): LlmConfig {
+    const openrouter = (m: string | undefined): boolean => !!m && providerOf(m) === 'openrouter';
+    const models = Object.fromEntries(Object.entries(repo.models ?? {}).filter(([, m]) => openrouter(m)));
+    const { provider, model, models: _m, budgetUsd, ...rest } = repo;
     return {
         ...rest,
-        ...(provider && provider !== 'claude-code' ? { provider } : {}),
-        ...(model && providerOf(model) !== 'claude-code' ? { model } : {}),
+        ...(provider === 'openrouter' ? { provider } : {}),
+        ...(openrouter(model) ? { model } : {}),
         ...(Object.keys(models).length ? { models } : {}),
+        ...(budgetUsd !== undefined && (selectedProvider(repo) ?? 'openrouter') === 'openrouter' ? { budgetUsd } : {}),
     };
 }
 
@@ -165,21 +181,22 @@ export function userConfigDir(env: Record<string, string | undefined> = process.
 
 const TRUST_FILE = 'trusted-repositories.json';
 
-interface TrustFile { claudeCode?: Record<string, string> }
+/** Per provider, the repository roots the user allowed it for, with the time of the yes. */
+type TrustFile = Record<string, Record<string, string>>;
 
 function readTrust(dir: string): TrustFile {
     try { return JSON.parse(readFileSync(path.join(dir, TRUST_FILE), 'utf8')) as TrustFile; } catch { return {}; }
 }
 
-/** Whether the user confirmed once that this repository's .tnil may select claude-code. */
-export function isTrusted(root: string, dir = userConfigDir()): boolean {
-    return !!readTrust(dir).claudeCode?.[root];
+/** Whether the user confirmed once that this repository's .tnil may select the provider. */
+export function isTrusted(root: string, provider: string, dir = userConfigDir()): boolean {
+    return !!readTrust(dir)[provider]?.[root];
 }
 
-/** Remembers the user's yes for this repository. */
-export function trust(root: string, dir = userConfigDir()): void {
+/** Remembers the user's yes for this repository and provider. */
+export function trust(root: string, provider: string, dir = userConfigDir()): void {
     const t = readTrust(dir);
-    t.claudeCode = { ...(t.claudeCode ?? {}), [root]: new Date().toISOString() };
+    t[provider] = { ...(t[provider] ?? {}), [root]: new Date().toISOString() };
     mkdirSync(dir, { recursive: true });
     const file = path.join(dir, TRUST_FILE), tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(t, null, 2) + '\n');
