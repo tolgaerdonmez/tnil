@@ -71,6 +71,8 @@ export interface AnalysisOptions {
     signal?: AbortSignal;
     /** Asks the user a yes/no question on the terminal; absent without one (the answer is then no). */
     confirm?: (question: string) => Promise<boolean>;
+    /** Continue the interrupted run in the working directory instead of starting a new one (--resume). */
+    resume?: boolean;
 }
 
 export interface Selection { shown: Recommendation[]; eligible: number; ranked: number; best: number | null }
