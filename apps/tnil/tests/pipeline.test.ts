@@ -257,6 +257,8 @@ test("a repository's .tnil that selects claude-code needs the user's yes once", 
     // (asked for explicitly, the missing rule registry of this test repository is then an error, after the trust check)
     await assert.rejects(llmSettings(t2, options({ directory: other, llm: { provider: 'claude-code' }, confirm: async (q) => { asked.push(q); return true; } }), []), /rule registry/);
     assert.equal(asked.length, 2);
+    // One role by flag selects it too: without a terminal the run stays on claude-code, with no mismatch error.
+    await assert.rejects(llmSettings(t2, options({ directory: other, llm: { roleModels: { synthesizer: 'claude-code/claude-opus-5-5' } } }), []), /rule registry/);
     assert.equal(isTrusted(t2.root), false);
 });
 

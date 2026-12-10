@@ -73,6 +73,9 @@ test("only the repository's file selecting claude-code needs the user's confirma
     assert.equal(resolveLlm({}, { model: O }).needsTrust, true);
     assert.equal(resolveLlm({}, { provider: 'claude-code' }, { provider: 'claude-code' }).needsTrust, false, 'your own config selects it too');
     assert.equal(resolveLlm({}, { provider: 'claude-code' }, { model: H }).needsTrust, false);
+    assert.equal(resolveLlm({}, { provider: 'claude-code' }, { models: { synthesizer: O } }).needsTrust, false, 'one role in your own config');
+    assert.equal(resolveLlm({ roleModels: { synthesizer: O } }, { provider: 'claude-code' }).needsTrust, false, 'one role by flag');
+    assert.equal(resolveLlm({}, { provider: 'claude-code' }, { models: { synthesizer: LUNA } }).needsTrust, true);
     assert.equal(resolveLlm({ provider: 'claude-code' }, { provider: 'claude-code' }).needsTrust, false, 'the flag selects it');
     assert.equal(resolveLlm({ provider: 'openrouter' }, { provider: 'claude-code' }).needsTrust, false, 'the flag overrides it');
     assert.equal(resolveLlm({ llm: false }, { provider: 'claude-code' }).needsTrust, false, 'no LLM stage, nothing to confirm');

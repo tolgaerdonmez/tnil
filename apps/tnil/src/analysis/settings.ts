@@ -136,7 +136,8 @@ export function resolveLlm(flags: LlmFlags, repo: LlmConfig = {}, user: LlmConfi
         reference = false;
     }
     const explicit = enabled && enabledSource !== 'default';
-    const userSelectsClaude = user.provider === 'claude-code' || (!!user.model && providerOf(user.model) === 'claude-code');
+    const ownModels = [user.model, ...Object.values(user.models ?? {}), ...Object.values(flags.roleModels ?? {})];
+    const userSelectsClaude = user.provider === 'claude-code' || ownModels.some((m) => !!m && providerOf(m) === 'claude-code');
     const needsTrust = enabled && provider === 'claude-code' && providerSource === 'repo' && !userSelectsClaude;
     return {
         enabled, explicit, reference, provider, models, budgetUsd, maxParallelSubagents: maxParallel,

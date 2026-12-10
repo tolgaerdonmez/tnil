@@ -7,8 +7,7 @@ cylinder (the `cy` CLI) hands secrets to agents and scripts at run time, so no k
 
 | Secret file | Key | Holds | Boxes that can decrypt it |
 | --- | --- | --- | --- |
-| `llm` | `check24-llm-api-key` | The CHECK24 HackaTUM LLM API key (endpoint `https://hackatum.check24.de/llm`) | `tolga-mac` |
-| `tolga` | `openrouter-api-key` | The repository owner's personal OpenRouter inference key `hackatum26-arch-agent` ($10 limit), for code that must not go to the CHECK24 endpoint | `tolga-mac` only |
+| `tolga` | `openrouter-api-key` | The repository owner's personal OpenRouter inference key `hackatum26-arch-agent` ($10 limit) | `tolga-mac` only |
 
 The `tolga` file is the owner's personal key and is never shared: it stays encrypted to the owner's box `tolga-mac` alone, and no colleague's box is ever added to it (`cy box add … --file llm` only, never `--file tolga`).
 
@@ -22,25 +21,6 @@ The files here are encrypted with [sops](https://github.com/getsops/sops) and ag
 `cy` reads secrets only from the default branch (`main`) and only when the signed manifest covers the exact ciphertext, so a change on a branch has no effect until it is merged.
 `cy secret list` shows file names, keys and boxes, never values.
 
-## Run something with the key
-
-Add a profile to `~/.config/cylinder/cylinder.toml` on your box:
-
-```toml
-[profiles.hackatum26-llm]
-capabilities = ["secret:tolgaerdonmez/hackatum26/llm/check24-llm-api-key#read"]
-secret_env = { CHECK24_LLM_API_KEY = "tolgaerdonmez/hackatum26/llm/check24-llm-api-key" }
-```
-
-Then start a grant and run the command under it:
-
-```sh
-cy grant my-job --profile hackatum26-llm
-cy run --grant g_… --end-on-exit -- python my_script.py
-```
-
-The command sees the key as `CHECK24_LLM_API_KEY`; it never appears in argv, the grant workspace, audit or `cy` output.
-Secrets outside `agent/` need the box owner's word, so the first grant may come back `pending` until it is approved (`cy approve`, then `cy grant resume`).
 Check the store at any time with:
 
 ```sh
@@ -68,4 +48,4 @@ cy secret verify tolgaerdonmez/hackatum26
    cy box add <your-box> --recipient age1… --file llm
    ```
 
-4. After that PR is merged, `cy secret list` shows your box on `llm`, and the profile above works on your machine.
+4. After that PR is merged, `cy secret list` shows your box on `llm`.
