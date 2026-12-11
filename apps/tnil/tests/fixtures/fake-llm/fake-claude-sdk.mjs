@@ -8,7 +8,11 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { INPUT_TOKENS, hangs, logRequest, never, respond } from './scenario.mjs';
+import { INPUT_TOKENS, hangs, logRequest, never, respond as scripted } from './scenario.mjs';
+import { replayResponder } from './replay.mjs';
+
+// FAKE_REPLAY: answer from a recording (replay.mjs) instead of the scripted reviewer.
+const respond = process.env.FAKE_REPLAY ? replayResponder(process.env.FAKE_REPLAY) : scripted;
 
 const STORE = process.env.FAKE_CLAUDE_STORE;
 const PLAN_LIMIT_AT = Number(process.env.FAKE_PLAN_LIMIT_AT || 0);
@@ -58,21 +62,24 @@ export function query({ prompt, options }) {
                 const r = respond(history);
                 if (hangs(r.unit)) await never();
                 requests++;
-                logRequest('claude', r.unit);
+                logRequest('claude', r.unit, r.divergence ? { divergence: true } : {});
                 if (PLAN_LIMIT_AT && requests === PLAN_LIMIT_AT) {
                     emit({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', overageStatus: 'rejected', rateLimitType: 'five_hour', resetsAt: 2000000000 } });
                     stop = 'error_during_execution';
                     break;
                 }
-                emit({ type: 'stream_event', event: { type: 'message_start', message: { model, usage: { input_tokens: INPUT_TOKENS, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } } });
+                const u = r.usage ?? { input: INPUT_TOKENS, output: 0, cacheRead: 0, cacheWrite: 0 };
+                emit({ type: 'stream_event', event: { type: 'message_start', message: { model, usage: { input_tokens: u.input ?? 0, output_tokens: 0, cache_read_input_tokens: u.cacheRead ?? 0, cache_creation_input_tokens: u.cacheWrite ?? 0 } } } });
                 await new Promise((res) => setImmediate(res));
                 const calls = (r.calls ?? []).map((c, k) => ({ id: `toolu_${r.unit}_${history.length}_${k}`, ...c }));
                 history.push({ role: 'assistant', text: r.text ?? '', calls });
                 save();
                 const t = (totals[model] ??= { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0 });
-                t.inputTokens += INPUT_TOKENS;
-                t.costUSD += 0.12;
-                emit({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: calls.length ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 0 } } });
+                t.inputTokens += u.input ?? 0;
+                t.outputTokens += u.output ?? 0;
+                t.cacheReadInputTokens += u.cacheRead ?? 0;
+                t.cacheCreationInputTokens += u.cacheWrite ?? 0;
+                emit({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: calls.length ? 'tool_use' : 'end_turn' }, usage: { output_tokens: u.output ?? 0 } } });
                 emit({ type: 'assistant', message: { content: [...(r.text ? [{ type: 'text', text: r.text }] : []), ...calls.map((c) => ({ type: 'tool_use', id: c.id, name: `mcp__tnil__${c.name}`, input: c.args }))] } });
                 await new Promise((res) => setImmediate(res));
                 if (!calls.length) break;

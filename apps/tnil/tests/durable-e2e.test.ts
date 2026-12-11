@@ -17,12 +17,12 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 // @ts-expect-error a JavaScript fixture
-import { INPUT_TOKENS, respond } from './fixtures/fake-llm/scenario.mjs';
+import { startFakeOpenRouter } from './fixtures/fake-llm/openrouter-server.mjs';
 
 const APP = path.resolve(import.meta.dirname, '..');
 const BIN = path.join(APP, 'bin', 'tnil.mjs');
@@ -90,52 +90,9 @@ async function waitFor<T>(what: string, get: () => T | null | undefined | false,
     }
 }
 
-// ---- a fake OpenRouter (OpenAI chat completions, streamed) for the pi harness ------------------------------------
+// ---- a fake OpenRouter for the pi harness (fixtures/fake-llm/openrouter-server.mjs) ----------------------------------
 
-const fakeOr = { log: '', stallAt: 0, hangUnit: '', count: 0 };
-
-const textOf = (c: any): string => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((p: any) => p?.text ?? '').join('') : '');
-
-/** OpenAI messages as the scenario's conversation. */
-function conversation(messages: any[]): any[] {
-    const out: any[] = [];
-    for (const m of messages) {
-        if (m.role === 'user') out.push({ role: 'user', text: textOf(m.content) });
-        else if (m.role === 'assistant') out.push({ role: 'assistant', text: textOf(m.content), calls: (m.tool_calls ?? []).map((c: any) => ({ id: c.id, name: c.function?.name, args: JSON.parse(c.function?.arguments || '{}') })) });
-        else if (m.role === 'tool') out.push({ role: 'tool', id: m.tool_call_id, text: textOf(m.content), isError: /^(blocked|interrupted)/i.test(textOf(m.content)) });
-    }
-    return out;
-}
-
-function startFakeOpenRouter(): Promise<{ server: Server; url: string }> {
-    const handle = async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method === 'GET') { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: { limit: null, limit_remaining: null } })); return; }
-        let raw = '';
-        for await (const chunk of req) raw += chunk;
-        const body = JSON.parse(raw || '{}');
-        const history = conversation(body.messages ?? []);
-        const r = respond(history);
-        if (fakeOr.hangUnit && r.unit === fakeOr.hangUnit) return;
-        const n = ++fakeOr.count;
-        if (fakeOr.log) writeFileSync(fakeOr.log, JSON.stringify({ by: 'pi', unit: r.unit }) + '\n', { flag: 'a' });
-        if (fakeOr.stallAt && n === fakeOr.stallAt) { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write(': stalled\n\n'); return; }
-        const id = `gen-${n}`;
-        const chunk = (choices: any[], extra: Record<string, unknown> = {}) => `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: 0, model: body.model, choices, ...extra })}\n\n`;
-        res.writeHead(200, { 'content-type': 'text/event-stream' });
-        if (r.calls) {
-            const k = history.filter((m: any) => m.role === 'assistant').length;
-            res.write(chunk([{ index: 0, delta: { role: 'assistant', tool_calls: r.calls.map((c: any, j: number) => ({ index: j, id: `call_${r.unit}_${k}_${j}`, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } })) }, finish_reason: null }]));
-            res.write(chunk([{ index: 0, delta: {}, finish_reason: 'tool_calls' }]));
-        } else {
-            res.write(chunk([{ index: 0, delta: { role: 'assistant', content: r.text }, finish_reason: null }]));
-            res.write(chunk([{ index: 0, delta: {}, finish_reason: 'stop' }]));
-        }
-        res.write(chunk([], { usage: { prompt_tokens: INPUT_TOKENS, completion_tokens: 0, total_tokens: INPUT_TOKENS } }));
-        res.end('data: [DONE]\n\n');
-    };
-    const server = createServer((req, res) => { handle(req, res).catch((e) => { res.writeHead(500).end(String(e)); }); });
-    return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${(server.address() as any).port}` })));
-}
+let fakeOr: { log: string; stallAt: number; hangUnit: string; count: number } = { log: '', stallAt: 0, hangUnit: '', count: 0 };
 
 // ---- one run of tnil check per harness -----------------------------------------------------------------------------
 
@@ -236,6 +193,7 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
         makeRepo();
         const s = await startFakeOpenRouter();
         server = s.server;
+        fakeOr = s.state;
         orUrl = s.url;
     });
     after(() => {

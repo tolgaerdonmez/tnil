@@ -1,0 +1,13 @@
+{
+  "repo": "cylinder (subset, fixtures/replay/cylinder)",
+  "commit": "e83a8274de5c65340996f23c3468ab0258969bef",
+  "source": "cylinder 6950ae6 (branch fm/cylinder-oss-prep, PR #35)",
+  "recorded": {
+    "claude": {
+      "date": "2026-12-11",
+      "model": "claude-code/claude-haiku-5-5",
+      "budgetUsd": 0.6,
+      "maxParallelSubagents": 1
+    }
+  }
+}
