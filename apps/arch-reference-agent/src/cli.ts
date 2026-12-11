@@ -9,6 +9,7 @@
  *   npm run arch-reference -- compare --out <run dir> --arch-run <dir>           -> ranked.json, ranked.md
  *   npm run arch-reference -- eval    --out <run dir> [--arch-run <dir>]         golden-set location match
  */
+import { createHash } from 'node:crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { env } from 'node:process';
@@ -63,7 +64,8 @@ const USAGE = 'usage: npm run arch-reference -- <run|map|filter|reduce|assign|fi
     '  --budget-usd N (1, for all phases of the run directory together) --no-orchestrator (dispatch the deterministic partition)\n' +
     '  --registry FILE (analysis/rules/<repo>.yml) --goldens DIR (analysis/goldens/<repo>) --phoenix URL\n' +
     '  --resume: continue the interrupted run in --out from its journal: finished phases are skipped, the map phase keeps the groups\n' +
-    '    its mappers finished, filter the Jev answers it has, assign the jobs it finished, and the spend so far counts against --budget-usd';
+    '    its mappers finished, filter the Jev answers it has, assign the jobs it finished, and the spend so far counts against --budget-usd;\n' +
+    '    synthesis and compare run again when the --arch-run findings changed since they ran';
 const PHASES = ['map', 'filter', 'reduce', 'assign', 'findings', 'synthesis'];
 if (args.help || ![...PHASES, 'run', 'eval', 'score'].includes(command)) { console.log(USAGE); process.exit(args.help ? 0 : 2); }
 const num = (k: string, min: number) => { const v = Number((args as any)[k]); if (!Number.isFinite(v) || v < min) { console.error('--' + k + ' must be a number >= ' + min); process.exit(2); } return v; };
@@ -116,8 +118,23 @@ const tracer = trace.getTracer('arch-reference-agent');
 const runMeta = (): any => (existsSync(path.join(outDir, 'run.json')) ? JSON.parse(readFileSync(path.join(outDir, 'run.json'), 'utf8')) : { repo: analysis.repoName, commit: analysis.commit, graphDir: path.resolve(graphDir), part, phases: {} });
 const spentBefore = (phase: string) => readdirSync(outDir).filter((f) => /^cost-.+\.json$/.test(f) && f !== 'cost-' + phase + '.json').reduce((s, f) => s + (JSON.parse(readFileSync(path.join(outDir, f), 'utf8')).total?.cost ?? 0), 0);
 
-/** One phase: a fresh run state (cost, budget, sessions), a root span, cost-<phase>.json and run.json. */
-async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Record<string, unknown>>) {
+/** The phases that rank the findings of arch-agent's run (--arch-run). */
+const RANKS_REVIEW = ['synthesis', 'compare'];
+
+/** What those phases read of arch-agent's run, as a hash; undefined without one. */
+function reviewHash(): string | undefined {
+    const dir = args['arch-run'] ?? runMeta().archRun;
+    if (!dir) return undefined;
+    const hash = createHash('sha256');
+    for (const f of ['findings.json', 'verdicts.json']) if (existsSync(path.join(dir, f))) hash.update(readFileSync(path.join(dir, f)));
+    return hash.digest('hex');
+}
+
+/**
+ * One phase: a fresh run state (cost, budget, sessions), a root span, cost-<phase>.json and run.json. review: the hash of
+ * the review the phase ranks. redo: a resume runs the phase from the start, with its spend so far still counted.
+ */
+async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Record<string, unknown>>, review?: string, redo = false) {
     const spent = spentBefore(name);
     const budget = num('budget-usd', 0.0001) - spent;
     if (budget <= 0) throw new Error('budget of $' + args['budget-usd'] + ' used up by earlier phases ($' + spent.toFixed(4) + ')');
@@ -129,7 +146,7 @@ async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Recor
     setRun(run);
     run.journal = journal;
     run.journalScope = name;
-    run.resumed = resume;
+    run.resumed = resume && !redo;
     if (!resume) journal.reset(name);
     else {
         // The spend of the interrupted attempt counts again: the phase's budget holds across the resume. The sessions and
@@ -138,6 +155,7 @@ async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Recor
         if (run.llmCalls.length) console.log('phase ' + name + ': resumed, $' + run.llmCalls.reduce((s, c) => s + c.cost, 0).toFixed(4) + ' spent before the interruption');
         checkBudget(run);
     }
+    if (review && !journal.records(name, 'meta').length) journal.append({ t: 'meta', scope: name, review });
     const root = tracer.startSpan('arch-reference ' + name + ' ' + analysis.repoName, { attributes: { 'openinference.span.kind': 'CHAIN', 'session.id': run.runId, 'input.value': name + ' ' + analysis.repoName + '@' + analysis.commit.slice(0, 10) + ', ' + outDir } }, rootContext());
     run.rootSpan = root;
     (run as any).tracePhase = name;
@@ -603,9 +621,18 @@ try {
         // a synthesis that reuses the recorded ranking is its own phase record, so the LLM run's cost and time stay in run.json
         for (const p of todo) {
             const name = p === 'synthesis' && args['reuse-ranking'] ? 'synthesis-reuse' : p;
-            // --resume: a phase that finished before the interruption keeps its output.
-            if (resume && runMeta().phases?.[name]?.status === 'finished') { console.log('phase ' + name + ': finished before the interruption, kept'); continue; }
-            await phase(name, fns[p]);
+            const review = RANKS_REVIEW.includes(p) ? reviewHash() : undefined;
+            // --resume: a phase that finished before the interruption keeps its output, unless it ranked a review that has
+            // changed since (a resume continued it).
+            const outdated = resume && !!review && journal.records(name, 'meta').some((r) => r.review !== review);
+            if (outdated) {
+                const m = runMeta();
+                delete m.phases[name];
+                writeFileSync(path.join(outDir, 'run.json'), JSON.stringify(m, null, 2) + '\n');
+                journal.reset(name, ['llm', 'llm-start']);
+                console.log('phase ' + name + ': the review changed since it ran, running it again');
+            } else if (resume && runMeta().phases?.[name]?.status === 'finished') { console.log('phase ' + name + ': finished before the interruption, kept'); continue; }
+            await phase(name, fns[p], review, outdated);
         }
         console.log('output: ' + outDir);
     }

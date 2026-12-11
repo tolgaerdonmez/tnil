@@ -148,14 +148,15 @@ const compaction = { compactAt: Number(args['compact-at']), keepRecent: Number(a
 if (compaction.compactAt > 0 && !process.env.TYPESAFE_API_KEY) console.log("warning: --compact-at without TYPESAFE_API_KEY: compactions use pi's built-in summary on the session model");
 setRun(run);
 // The run journal (journal.ts): a fresh run starts it over, --resume continues it. A resume must be of the same commit,
-// model, reviewer interface and scope; anything else would mix two different reviews.
+// model, reviewer interface, scope, and units and dossiers of the same size; anything else would mix two different reviews.
 const journal = new Journal(outDir);
 if (!args.resume) journal.reset();
 run.journal = journal;
 run.journalScope = command === 'rules' ? 'rules' : 'review';
 run.resumed = !!args.resume;
 if (command === 'rules' || !args['no-review']) {
-    const differs = checkMeta(journal, run.journalScope, { commit: analysis.commit, model: args.model, interface: command === 'rules' ? null : run.interface, scope: scopeText });
+    const review = command === 'rules' ? {} : { unitLines: opts.unitLines, dossier: dossierOpts };
+    const differs = checkMeta(journal, run.journalScope, { commit: analysis.commit, model: args.model, interface: command === 'rules' ? null : run.interface, scope: scopeText, ...review });
     if (differs.length) { console.error(`--resume: the interrupted run in ${outDir} differs: ${differs.join('; ')}; run without --resume to start over`); process.exit(2); }
 }
 

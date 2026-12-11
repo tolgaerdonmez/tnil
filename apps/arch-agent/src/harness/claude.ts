@@ -12,7 +12,7 @@
  *   titled "tnil · <stage> · <unit> · <run>" and tagged "tnil" (listSessions, claude --resume). A transcript Claude Code
  *   has removed since (cleanupPeriodDays) cannot be resumed: that session's work starts over, and tnil says so;
  * - every prompt is journaled as sent and as done under its stable request id: a done prompt is not sent again, and a
- *   prompt the process died during continues on the resumed session (`resume`) with a continuation message;
+ *   prompt the process died during continues on the resumed session (`resume`) with a continuation message and its text;
  * - tool calls run through tnil's durable tool layer (src/harness/common.ts) by the call's tool_use id, so a call the
  *   resumed turn repeats gets its stored result.
  *
@@ -297,8 +297,9 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
                 if (!(await gate.wait())) { stopDeclined(); return; }
                 if (getRun().budgetExceeded) return;
                 if (!q) await open();
-                // A prompt sent before the interruption continues on the resumed session instead of being sent again.
-                let message = status === 'sent' ? CONTINUE : text;
+                // A prompt sent before the interruption continues on the resumed session. Its text goes along: the process
+                // may have died before Claude Code stored it.
+                let message = status === 'sent' ? `${CONTINUE}\n\nThe task you were working on:\n\n${text}` : text;
                 if (!status) j?.append({ t: 'prompt', scope, key, id: rid, status: 'sent', at: new Date().toISOString() });
                 for (;;) {
                     rec.agentStart(key, message);
@@ -341,9 +342,7 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
 
     return {
         id: 'claude-agent-sdk',
-        capabilities: { ownCompaction: true, retriesInFlightRequest: false, resumesTurnsSilently: false },
         session,
-        interruptAll: () => usageGate().interruptAll(),
         async close() { await Promise.allSettled([...tagging]); tagging.clear(); },
     };
 }

@@ -67,11 +67,12 @@ export async function openPiDurable(o) {
                     if (hangs(r.unit)) await never();
                     logRequest('fake', r.unit);
                     const calls = (r.calls ?? []).map((c, k) => ({ id: `fake_${r.unit}_${h.length}_${k}`, ...c }));
-                    const cost = (INPUT_TOKENS * 0.1) / 1e6;
+                    const input = r.usage?.input ?? INPUT_TOKENS;
+                    const cost = (input * 0.1) / 1e6;
                     const exceeded = rec.llmEnd(key, {
                         provider: model.provider, model: model.id, stopReason: calls.length ? 'toolUse' : 'stop',
                         content: [{ type: 'text', text: r.text ?? '' }, ...calls.map((c) => ({ type: 'toolCall', name: c.name, arguments: c.args }))],
-                        usage: { input: INPUT_TOKENS, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: INPUT_TOKENS, cost: { total: cost } },
+                        usage: { input, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: input, cost: { total: cost } },
                     }, { request: true });
                     append({ t: 'msg', key, msg: { role: 'assistant', text: r.text ?? '', calls } });
                     crashPoint('llm_end');
@@ -86,9 +87,7 @@ export async function openPiDurable(o) {
 
     return {
         id: 'fake',
-        capabilities: { ownCompaction: false, retriesInFlightRequest: true, resumesTurnsSilently: true },
         session,
-        interruptAll() { for (const r of recs) if (r.key) stopped.add(r.key); },
         async close() {},
     };
 }

@@ -11,12 +11,13 @@
  *   resumes its sessions.
  * All three answer with the same scripted reviewer (fixtures/fake-llm/scenario.mjs). Crashes are injected with
  * TNIL_CRASH_AT=<event>:<n> (arch-agent's src/crash.ts, the pipeline's crash_point), which kills the pipeline's whole
- * process group with SIGKILL. Skipped when depgraph's or arch-agent's dependencies are not installed.
+ * process group with SIGKILL. The reference swarm's Jev calls (npx jev-axi) go to a fake npx that keeps every note.
+ * Skipped when depgraph's, arch-agent's or arch-reference-agent's dependencies are not installed.
  */
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -27,7 +28,7 @@ import { startFakeOpenRouter } from './fixtures/fake-llm/openrouter-server.mjs';
 const APP = path.resolve(import.meta.dirname, '..');
 const BIN = path.join(APP, 'bin', 'tnil.mjs');
 const PRELOAD = path.join(import.meta.dirname, 'fixtures', 'fake-llm', 'preload.mjs');
-const NEEDS = ['depgraph', 'arch-agent'].map((a) => path.resolve(APP, '..', a, 'node_modules'));
+const NEEDS = ['depgraph', 'arch-agent', 'arch-reference-agent'].map((a) => path.resolve(APP, '..', a, 'node_modules'));
 const missing = NEEDS.find((d) => !existsSync(d));
 const skip = missing ? `dependencies are not installed (${missing}); run npm ci there` : false;
 
@@ -179,8 +180,18 @@ function assertJournal(c: Case) {
 
 const baselines = new Map<HarnessName, { outputs: ReturnType<typeof outputs>; requests: number; calls: number; cost: number }>();
 
-async function resumeToEnd(c: Case, extraArgs: string[] = []): Promise<Result> {
-    const r = await c.run(['--resume', ...extraArgs]);
+/** A directory with an npx that answers every Jev question with "relevant". */
+function fakeJev(): string {
+    const bin = path.join(tmp, 'fake-jev');
+    mkdirSync(bin, { recursive: true });
+    const answer = JSON.stringify({ answers: [{ id: 'relevant', answer: 0.9, confidence: 0.9 }, { id: 'why', answer: 'structure', confidence: 0.9 }], usage: '$0', raw: [] });
+    writeFileSync(path.join(bin, 'npx'), `#!/bin/sh\necho '${answer}'\n`);
+    chmodSync(path.join(bin, 'npx'), 0o755);
+    return bin;
+}
+
+async function resumeToEnd(c: Case, extraArgs: string[] = [], extraEnv: NodeJS.ProcessEnv = {}): Promise<Result> {
+    const r = await c.run(['--resume', ...extraArgs], extraEnv);
     assert.equal(r.code, 0, r.stderr);
     assert.equal(readJson(path.join(c.work, 'pipeline', 'progress.json')).status, 'done');
     return r;
@@ -334,6 +345,33 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 const cost = c.agent('cost.json');
                 assert.equal(cost.total.calls, c.requests().length, 'every request is counted once across the resumes');
                 assert.ok(c.requests().length <= base.requests + 2, `${c.requests().length} requests, baseline ${base.requests}`);
+            });
+
+            test('D2/D15 a review the resume continues is ranked again by the reference swarm; its other phases are kept', async () => {
+                const price = h === 'claude' ? 0.12 : 0.1;
+                const c = newCase(h, (price * 3.5).toFixed(2));
+                const env = { FAKE_FINDING_UNIT: 'gamma', PATH: `${fakeJev()}${path.delimiter}${process.env.PATH}` };
+                // The fake OpenRouter of the pi harness answers in this process.
+                process.env.FAKE_FINDING_UNIT = env.FAKE_FINDING_UNIT;
+                try {
+                    const first = await c.run(['--reference'], env);
+                    assert.equal(first.code, 0, first.stderr);
+                    const stages = JSON.parse(first.stdout).stages;
+                    assert.deepEqual(['agent', 'reference'].map((n) => stages.find((s: any) => s.name === n)?.status), ['partial', 'ok'], first.stderr);
+                    const ranked = () => readJson(path.join(c.work, 'pipeline', 'reference', 'ranked.json'));
+                    const cites = (id: string) => ranked().some((x: any) => x.id === id || x.arch_agent_ids?.includes(id));
+                    assert.ok(!c.agent('findings.json').some((f: any) => f.title === 'A problem in gamma'), 'the budget stopped the review before gamma');
+                    const before = c.requests().length;
+                    await resumeToEnd(c, ['--reference', '--budget-usd', '5'], env);
+                    const found = c.agent('findings.json').find((f: any) => f.title === 'A problem in gamma');
+                    assert.ok(found, 'the resumed review recorded its finding');
+                    assert.ok(cites(found.id), `the ranking misses ${found.id}: ${JSON.stringify(ranked())}`);
+                    assert.equal(readJson(path.join(c.work, 'pipeline', 'manifest.json')).outputs.agent_findings, path.join(c.work, 'pipeline', 'reference', 'ranked.json'));
+                    const swarm = c.requests().slice(before).map((x) => String(x.unit)).filter((u) => !['alpha', 'beta', 'gamma'].includes(u));
+                    assert.deepEqual([...new Set(swarm)], ['synthesizer']);
+                } finally {
+                    delete process.env.FAKE_FINDING_UNIT;
+                }
             });
 
             test('D11 Ctrl-C stops the run with a resume hint; the resume finishes it', async () => {

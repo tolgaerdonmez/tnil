@@ -8,6 +8,7 @@
  *   resume     one resume of the scope (its count numbers the continuation prompts a resume sends)
  *   session    an agent session opened under a stable key, with the harness's own id for it and what the stage needs
  *              to rebuild its state (the unit, the role)
+ *   ask        a prompt a stage gave a session, with its id and text: a reopened session gets them again, in order
  *   prompt     a prompt of a session sent (status sent) or answered (done), by its stable request id
  *   llm-start  a model request started (a request that starts and never ends is a lost request)
  *   llm        one finished LLM request with its tokens and cost, the moment it ends
@@ -27,7 +28,7 @@ import path from 'node:path';
 
 export const JOURNAL_FILE = 'journal.jsonl';
 
-export type RecordType = 'meta' | 'resume' | 'session' | 'prompt' | 'llm-start' | 'llm' | 'tool' | 'read' | 'rejected' | 'unit' | 'jev' | 'pause';
+export type RecordType = 'meta' | 'resume' | 'session' | 'ask' | 'prompt' | 'llm-start' | 'llm' | 'tool' | 'read' | 'rejected' | 'unit' | 'jev' | 'pause';
 export interface JournalRecord { t: RecordType; scope: string; [k: string]: any }
 
 export class Journal {
@@ -67,11 +68,11 @@ export class Journal {
         return out;
     }
 
-    /** Starts over: drops the records of `scope`, or every record. */
-    reset(scope?: string): void {
+    /** Starts over: drops the records of `scope` (but those of the types in `keep`), or every record. */
+    reset(scope?: string, keep: RecordType[] = []): void {
         if (scope === undefined) { rmSync(this.file, { force: true }); this.cache = []; this.tools.clear(); return; }
-        const keep = this.load().filter((r) => r.scope !== scope);
-        writeFileSync(this.file, keep.map((r) => JSON.stringify(r) + '\n').join(''));
+        const left = this.load().filter((r) => r.scope !== scope || keep.includes(r.t));
+        writeFileSync(this.file, left.map((r) => JSON.stringify(r) + '\n').join(''));
         this.cache = null;
     }
 

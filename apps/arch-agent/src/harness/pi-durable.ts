@@ -207,9 +207,7 @@ export async function openPiDurable(o: { dir: string; resume: boolean; models: M
 
     return {
         id: 'pi-durable',
-        capabilities: { ownCompaction: false, retriesInFlightRequest: true, resumesTurnsSilently: true },
         session,
-        interruptAll,
         async close() { await harness.close(C); },
     };
 }

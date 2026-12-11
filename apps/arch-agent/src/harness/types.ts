@@ -11,15 +11,6 @@ import type { CompactionOptions } from '../session.ts';
 
 export type HarnessId = 'pi-durable' | 'claude-agent-sdk' | 'fake';
 
-export interface Capabilities {
-    /** The harness compacts on its own (Claude); otherwise tnil configures compaction. */
-    ownCompaction: boolean;
-    /** A request the process died during is sent again by the harness itself, with nothing to add (pi-durable). */
-    retriesInFlightRequest: boolean;
-    /** An interrupted turn continues where it stopped without a continuation message from tnil. */
-    resumesTurnsSilently: boolean;
-}
-
 /** What a session runs with. The key is stable across resumes: the same key reopens the same durable session. */
 export interface SessionSpec {
     key: string;
@@ -52,9 +43,6 @@ export interface HarnessSession {
 
 export interface Harness {
     readonly id: HarnessId;
-    readonly capabilities: Capabilities;
     session(spec: SessionSpec): Promise<HarnessSession>;
-    /** Stops every running turn (the budget is reached). */
-    interruptAll(): void;
     close(): Promise<void>;
 }

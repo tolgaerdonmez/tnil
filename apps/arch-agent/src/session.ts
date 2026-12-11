@@ -20,6 +20,7 @@ import { installInFlightRetry } from './openrouter.ts';
 import { CLAUDE_PRICES, OPENROUTER_MAX_TOKENS, OPENROUTER_MODELS } from './providers.ts';
 import { CLAUDE_PROVIDER, claudeModel } from './backends/claude.ts';
 import { getRun } from './run-state.ts';
+import { scopeOf } from './harness/common.ts';
 import type { Harness, HarnessSession } from './harness/types.ts';
 import { APP } from './app.ts';
 
@@ -111,11 +112,6 @@ function harnessFor(model: any): Promise<Harness> {
     return h;
 }
 
-/** Stops every running turn of every harness of this process. */
-export async function interruptAllSessions(): Promise<void> {
-    for (const h of harnesses.values()) (await h).interruptAll();
-}
-
 /** Closes the harnesses this process opened (their stores stay on disk for a resume). */
 export async function closeHarnesses(): Promise<void> {
     const hs = [...harnesses.values()];
@@ -129,5 +125,34 @@ export async function closeHarnesses(): Promise<void> {
  */
 export async function newSession(opts: { key: string; state?: Record<string, unknown>; runtime: any; model: any; thinking: string; systemPrompt: string; tools: string[]; compaction?: CompactionOptions; extensions?: any[] }): Promise<AgentSession> {
     const h = await harnessFor(opts.model);
-    return h.session({ key: opts.key, state: opts.state, model: opts.model, runtime: opts.runtime, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: opts.tools, extensions: opts.extensions ?? [archAgentExtension], compaction: opts.compaction });
+    return journaledPrompts(await h.session({ key: opts.key, state: opts.state, model: opts.model, runtime: opts.runtime, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: opts.tools, extensions: opts.extensions ?? [archAgentExtension], compaction: opts.compaction }));
+}
+
+/**
+ * Journals every prompt before the harness gets it. A reopened session first gets its earlier prompts again, in order (the
+ * harness answers a finished one at once and continues an interrupted one), so a stage whose restored state no longer
+ * calls for a follow-up still waits for the one the interruption cut off.
+ */
+function journaledPrompts(s: HarnessSession): HarnessSession {
+    const run = getRun();
+    const scope = scopeOf(run);
+    const key = s.sessionId;
+    const earlier = run.journal?.records(scope, 'ask').filter((r) => r.key === key) ?? [];
+    const repeated = new Set<string>();
+    let n = 0;
+    return {
+        sessionId: key,
+        subscribe: (fn) => s.subscribe(fn),
+        dispose: () => s.dispose(),
+        async prompt(text: string, id?: string) {
+            const pid = id ?? String(++n);
+            for (const r of earlier.splice(0)) {
+                repeated.add(r.id);
+                await s.prompt(r.text, r.id);
+            }
+            if (repeated.has(pid)) return;
+            run.journal?.append({ t: 'ask', scope, key, id: pid, text });
+            await s.prompt(text, pid);
+        },
+    };
 }

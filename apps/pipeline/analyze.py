@@ -327,6 +327,28 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def settings_hash(directory: Optional[Path]) -> Optional[str]:
+    """The hash of what the .tnil directory's config.yml says about the analysis, without the budgets, which a resume may
+    raise; None when it says nothing else. A file outside the YAML subset read here is hashed whole."""
+    path = directory / tnil_config.CONFIG_FILE if directory else None
+    if not path or not path.is_file():
+        return None
+    try:
+        raw = ignore_file.parse_yaml(path.read_text(encoding="utf-8"), extended=True)
+    except ignore_file.IgnoreError:
+        return sha256(path)
+    if not isinstance(raw, dict):
+        return None
+    raw.pop("version", None)
+    for name in ("agent", "llm"):
+        section = raw.get(name)
+        if isinstance(section, dict):
+            section.pop("budgetUsd", None)
+        if not section:
+            raw.pop(name, None)
+    return hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest() if raw else None
+
+
 def fingerprint(args: argparse.Namespace, root: Path) -> dict:
     """What a resume must share with the interrupted run: every argument but those in RESUME_FREE, paths absolute."""
     out = {}
@@ -546,6 +568,9 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
     config = configuration(slug, directory=directory)
     # A resume must read the configuration files the interrupted run read.
     config_hashes = {k: sha256(v) for k, v in config.items() if v}
+    settings = settings_hash(directory)
+    if settings:
+        config_hashes["config"] = settings
     if progress.resumed and progress.data.get("config_sha256") not in (None, config_hashes):
         changed = sorted(k for k in set(config_hashes) | set(progress.data["config_sha256"])
                          if config_hashes.get(k) != progress.data["config_sha256"].get(k))
@@ -663,6 +688,9 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
             command += ["--" + key, config[key].relative_to(DEPGRAPH).as_posix()]
     graph_log = out / "logs" / "depgraph.log"
     if not keep_graph:
+        # The rebuilt graph holds no agent findings until they are joined into it again.
+        progress.data["stages"].pop("join", None)
+        progress.mark("depgraph", "started")
         with trace.stage("depgraph", "depgraph", {"findings": bool(findings_file)}) as span:
             failed_graph = run(command, DEPGRAPH, graph_log, trace.child_env(span), echo("depgraph"))
             span.result = {"exit_code": failed_graph}
@@ -702,6 +730,11 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
                 log("arch-agent: resuming the interrupted review")
         else:
             command_agent += ["--no-review"]
+        # What was built from the review's findings is out of date once it runs again: the swarm resumes (it ranks
+        # them again if they changed) and the graph joins them again.
+        progress.data["stages"].pop("join", None)
+        if "reference" in progress.data["stages"]:
+            progress.data["stages"]["reference"] = {"status": "started"}
         progress.mark("agent", "started")
         agent_findings = out / "agent" / "findings.json"
         with trace.stage("arch-agent", "arch-agent", {"review": bool(args.review), "scope": args.scope,
@@ -717,7 +750,6 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
                        if args.review else "%d rule-check findings, no review" % count})
         # A review the budget or a plan limit stopped stays resumable: --resume continues its units.
         progress.mark("agent", "done" if status == "ok" else "partial", entry=stages[-1])
-        progress.data["stages"].pop("join", None)
 
     # 5. The arch-reference-agent swarm: a reference architecture and one ranked list with arch-agent's findings.
     if args.reference and progress.done("reference"):
@@ -740,6 +772,7 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
         if progress.started("reference"):
             command_reference += ["--resume"]
             log("arch-reference-agent: resuming the interrupted swarm")
+        progress.data["stages"].pop("join", None)
         progress.mark("reference", "started")
         with trace.stage("arch-reference", "arch-reference", {"scope": args.scope, "budget_usd": args.budget_usd}) as span:
             code = run(command_reference, REFERENCE, reference_log, trace.child_env(span), "arch-reference",
@@ -759,7 +792,6 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
                            % (len(ranked), by["both"], by["arch-agent"], by["reference"], swarm_models)})
         progress.mark("reference", "done" if stages[-1]["status"] == "ok" else "partial", entry=stages[-1],
                       findings=str(agent_findings.relative_to(out)) if stages[-1]["status"] == "ok" else None)
-        progress.data["stages"].pop("join", None)
 
     if agent_findings and not progress.done("join"):
         with trace.stage("depgraph-join", "depgraph", {"agent_findings": str(agent_findings.relative_to(out))}) as span:
