@@ -269,7 +269,7 @@ class ResumeTest(unittest.TestCase):
     def test_the_interrupted_run_is_resumed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, out = Path(tmp), Path(tmp) / "out"
-            args = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5", "--run-id", "run-1"])
+            args = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5"])
             self.interrupted(out, args, root)
             again = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5", "--resume", "--verbose"])
             progress = analyze.resume_progress(out, again, root, "c0ffee")
@@ -288,9 +288,12 @@ class ResumeTest(unittest.TestCase):
             root, out = Path(tmp), Path(tmp) / "out"
             args = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5"])
             self.interrupted(out, args, root)
-            other = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.9", "--resume"])
-            with self.assertRaisesRegex(analyze.ResumeError, r"other settings \(budget_usd 0.5, now 0.9\)"):
+            other = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5", "--scope", "client", "--resume"])
+            with self.assertRaisesRegex(analyze.ResumeError, r'other settings \(scope "server", now "client"\)'):
                 analyze.resume_progress(out, other, root, "c0ffee")
+            # A higher budget continues a stage the budget stopped.
+            raised = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.9", "--resume"])
+            self.assertEqual(analyze.resume_progress(out, raised, root, "c0ffee")["run_id"], "run-1")
             same = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5", "--resume"])
             with self.assertRaisesRegex(analyze.ResumeError, r"analysed commit c0ffee, the checkout is at beef"):
                 analyze.resume_progress(out, same, root, "beef")

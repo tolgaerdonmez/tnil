@@ -185,20 +185,6 @@ export function readProgress(workDir: string): { run_id?: string; status?: strin
     try { return JSON.parse(readFileSync(path.join(workDir, 'pipeline', 'progress.json'), 'utf8')); } catch { return null; }
 }
 
-/**
- * --resume: the interrupted run of the working directory, checked before anything runs. The pipeline checks the rest
- * (the same commit, options and configuration files, no process still running it).
- */
-export function resumable(workDir: string): { runId: string; done: string[] } {
-    const p = readProgress(workDir);
-    if (!p?.run_id) throw new TnilError(`--resume: no interrupted run in ${workDir}; run without --resume`, 2);
-    if (p.status === 'done') throw new TnilError(`--resume: the last run in ${workDir} (${p.run_id}) finished; run without --resume for a new one`, 2);
-    return { runId: p.run_id, done: Object.entries(p.stages ?? {}).filter(([, s]) => s?.status === 'done').map(([k]) => k) };
-}
-
-/** A new run id: run-<UTC time>. */
-export const newRunId = (now = new Date()): string => `run-${now.toISOString().replace(/[:.]/g, '-').slice(0, 19)}Z`;
-
 const readJson = <T>(file: string): T => JSON.parse(readFileSync(file, 'utf8')) as T;
 
 interface LintRuns { runs?: { backend: string; ruleset?: string; status: string }[] }
@@ -334,29 +320,27 @@ export async function runAnalysis(o: AnalysisOptions): Promise<Analysis> {
     const t = await resolveTarget(o);
     checkPreconditions(o);
     try { mkdirSync(t.workDir, { recursive: true }); } catch (e) { throw new TnilError(`cannot use ${t.workDir} as the working directory: ${(e as Error).message}`); }
-    const resumed = o.resume ? resumable(t.workDir) : null;
-    const runId = resumed?.runId ?? newRunId();
     const warnings: string[] = [];
     const llm = await llmSettings(t, o, warnings);
     if (llm?.reference && !process.env.TYPESAFE_API_KEY) o.log('tnil: warning: TYPESAFE_API_KEY is not set; the swarm\'s Jev filter phase needs it unless jev-axi is logged in');
     const claude = !!llm && (llm.reference ? ROLES : (['reviewer'] as const)).some((r) => providerOf(llm.models[r]) === 'claude-code');
     if (claude) o.log('tnil: the claude-code stages use the Claude Code login of this machine; on a Claude plan they draw from its usage limits, and tnil pauses and asks before paid extra usage');
 
-    if (resumed) o.log(`tnil: resuming run ${runId}${resumed.done.length ? `; finished before the interruption: ${resumed.done.join(', ')}` : ''}`);
     o.log(`pipeline: analysing ${t.root}${o.lint ? ' with the linters' : ''}${llm ? ` with arch-agent's reviewers (${describeLlm(llm)}, part ${o.scope})` : ''}${llm?.reference ? ' and the reference architecture swarm' : ''}`);
     const askDir = path.join(t.workDir, 'ask');
     const stopWatching = claude ? watchQuestions(askDir, o) : () => {};
     // Without --verbose only the pipeline's progress lines are shown, up to its summary; the gap list is in coverage.md.
     let summary = false;
     const env = claude ? { ...process.env, [ASK_DIR_ENV]: askDir } : process.env;
-    // A run that stops before it finishes (Ctrl-C, a crash of a stage) leaves its progress in the working directory.
+    // A run that stops before it finishes (Ctrl-C, a crash, a stage the budget or a plan limit stopped) leaves its
+    // progress in the working directory; the pipeline checks a resume (the same commit, options and configuration).
     const hint = (): void => {
         const p = readProgress(t.workDir);
-        if (p?.run_id && p.status !== 'done') o.log(`tnil: run ${p.run_id} stopped before it finished; 'tnil check --resume' with the same options continues it, keeping the finished stages and reviewed units and counting the spend so far against the budget`);
+        if (p?.run_id && p.status !== 'done') o.log(`tnil: run ${p.run_id} stopped before it finished; 'tnil check --resume' with the same options continues it (a higher --budget-usd is allowed), keeping the finished stages, reviewed units and sessions and counting the spend so far against the budget`);
     };
     let r: Run;
     try {
-        r = await runPipeline([...pipelineArgs(t, o, llm), ...(resumed ? [] : ['--run-id', runId])], o, (l) => {
+        r = await runPipeline(pipelineArgs(t, o, llm), o, (l) => {
             if (o.verbose) { o.log(l); return; }
             if (l.startsWith('done. ')) summary = true;
             if (l.trim() && (!summary || l.startsWith('coverage: '))) o.log(`pipeline: ${l}`);
@@ -378,6 +362,7 @@ export async function runAnalysis(o: AnalysisOptions): Promise<Analysis> {
         throw new TnilError(`the analysis pipeline failed (${r.signal ? `signal ${r.signal}` : `exit code ${r.code}`})${r.error ? `: ${r.error}` : ''}`, r.code === 2 ? 2 : 1);
     }
 
+    hint();
     const manifest = readJson<Manifest>(manifestFile);
     const stages: StageInfo[] = [];
     for (const s of manifest.stages) {

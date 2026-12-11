@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -56,7 +57,8 @@ MARKER = ".pipeline-output"
 # continues an interrupted run where it stopped.
 PROGRESS = "progress.json"
 # Arguments that may differ between a run and its resume: they change neither what is analysed nor how.
-RESUME_FREE = frozenset({"resume", "run_id", "verbose", "no_viewer"})
+# A resume may raise the budget (a stage the budget stopped continues with more) and change what is printed.
+RESUME_FREE = frozenset({"resume", "verbose", "no_viewer", "budget_usd"})
 # Lines of an LLM stage that the user sees without --verbose: warnings, what the provider does to the run (OpenRouter's
 # limits, the Claude login and its extra usage) and why a run stopped ("stopped: ..." or "<phase> stopped: ...").
 NOTICE = re.compile(r"(warning|openrouter|claude): |([\w-]+ )?stopped: ")
@@ -398,17 +400,36 @@ class Progress:
         return stage if self.resumed and stage and stage.get("status") == "done" else None
 
     def started(self, name: str) -> bool:
-        """True when an interrupted run started this stage and did not finish it: the stage resumes its own work."""
+        """True when an interrupted run started this stage and did not finish it, or it stopped partial (the budget, a
+        plan limit): the stage resumes its own work."""
         stage = self.data["stages"].get(name)
-        return self.resumed and bool(stage) and stage.get("status") == "started"
+        return self.resumed and bool(stage) and stage.get("status") in ("started", "partial")
 
     def mark(self, name: str, status: str, **fields) -> None:
         self.data["stages"][name] = dict(fields, status=status)
         save_progress(self.out, self.data)
+        if status in ("done", "partial"):
+            crash_point("stage_done")
 
     def finish(self) -> None:
-        self.data["status"] = "done"
+        """The run ended: done, or stopped when a stage stopped partial (a resume continues it)."""
+        partial = any(s.get("status") == "partial" for s in self.data["stages"].values())
+        self.data["status"] = "stopped" if partial else "done"
         save_progress(self.out, self.data)
+
+
+_CRASH_AT = dict(p.split(":", 1) for p in os.environ.get("TNIL_CRASH_AT", "").replace(" ", "").split(",") if ":" in p)
+_CRASH_SEEN = Counter()  # type: Counter
+
+
+def crash_point(event: str) -> None:
+    """The durability tests' crash injection (TNIL_CRASH_AT=<event>:<n>, as in arch-agent's src/crash.ts): the n-th
+    time the pipeline reaches ``event``, its whole process group dies with SIGKILL. Unset, it does nothing."""
+    if event not in _CRASH_AT:
+        return
+    _CRASH_SEEN[event] += 1
+    if str(_CRASH_SEEN[event]) == _CRASH_AT[event]:
+        os.killpg(os.getpgid(0), signal.SIGKILL)
 
 
 ROLES = ("reviewer", "orchestrator", "mapper", "reducer", "assigner", "finder", "synthesizer")
@@ -490,11 +511,15 @@ def analyse(args) -> int:
         log("resuming run %s (finished before the interruption: %s)" % (data["run_id"], ", ".join(done) or "nothing"))
     else:
         prepare_output(out)
-        data = {"run_id": args.run_id or "run-" + time.strftime("%Y-%m-%dT%H-%M-%SZ", time.gmtime()), "commit": target.commit,
+        data = {"run_id": "run-" + time.strftime("%Y-%m-%dT%H-%M-%SZ", time.gmtime()), "commit": target.commit,
                 "fingerprint": fingerprint(args, root), "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "stages": {}, "resumed": []}
         log("run %s" % data["run_id"])
     data.update(status="running", pid=os.getpid())
+    # The stages' crash injection (TNIL_CRASH_AT) kills the pipeline's whole process group, as a power cut would.
+    os.environ["PIPELINE_PGID"] = str(os.getpgid(0))
+    # The run's id for the LLM stages (Claude session titles name it).
+    os.environ["TNIL_RUN_ID"] = data["run_id"]
     progress = Progress(out, data, bool(args.resume))
     save_progress(out, data)
     trace = Trace(out / "trace.jsonl" if args.trace else None, args.project)
@@ -690,7 +715,9 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
         count = len(json.loads(agent_findings.read_text(encoding="utf-8")))
         stages.append({"name": "agent", "status": status, "detail": "%d findings, part %s, model %s" % (count, args.scope, role_models(args)["reviewer"])
                        if args.review else "%d rule-check findings, no review" % count})
-        progress.mark("agent", "done", entry=stages[-1])
+        # A review the budget or a plan limit stopped stays resumable: --resume continues its units.
+        progress.mark("agent", "done" if status == "ok" else "partial", entry=stages[-1])
+        progress.data["stages"].pop("join", None)
 
     # 5. The arch-reference-agent swarm: a reference architecture and one ranked list with arch-agent's findings.
     if args.reference and progress.done("reference"):
@@ -730,8 +757,9 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
             by = Counter(f.get("source", "arch-agent") for f in ranked)
             stages.append({"name": "reference", "status": "ok", "detail": "%d ranked (%d both, %d arch-agent, %d reference), %s"
                            % (len(ranked), by["both"], by["arch-agent"], by["reference"], swarm_models)})
-        progress.mark("reference", "done", entry=stages[-1],
+        progress.mark("reference", "done" if stages[-1]["status"] == "ok" else "partial", entry=stages[-1],
                       findings=str(agent_findings.relative_to(out)) if stages[-1]["status"] == "ok" else None)
+        progress.data["stages"].pop("join", None)
 
     if agent_findings and not progress.done("join"):
         with trace.stage("depgraph-join", "depgraph", {"agent_findings": str(agent_findings.relative_to(out))}) as span:
@@ -820,7 +848,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--phoenix", default="http://localhost:6006", help="--trace: Phoenix collector (default http://localhost:6006)")
     parser.add_argument("--no-phoenix", action="store_true", help="--trace: no Phoenix export")
     parser.add_argument("--project", default="hackatum26-pipeline", help="--trace: Phoenix project (default hackatum26-pipeline)")
-    parser.add_argument("--run-id", metavar="ID", help="id of the run, kept in progress.json (default run-<UTC time>)")
     parser.add_argument("--resume", action="store_true",
                         help="continue the interrupted run in --out: stages it finished are kept, an LLM stage it was in resumes from "
                         "its journal (finished units kept, its spend so far counted against --budget-usd); needs the same commit, "
