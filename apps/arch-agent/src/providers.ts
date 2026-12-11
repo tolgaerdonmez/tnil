@@ -20,4 +20,3 @@ export const OPENROUTER_MODELS: Record<string, { name: string; input: number; ou
 };
 /** Output tokens every OpenRouter request may use (pi sends it as max_tokens, which OpenRouter reserves in-flight budget for). */
 export const OPENROUTER_MAX_TOKENS = 128000;
-

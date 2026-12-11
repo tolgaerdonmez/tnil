@@ -253,4 +253,3 @@ export async function openPiDurable(o: { dir: string; resume: boolean; models: M
         async close() { await harness.close(C); },
     };
 }
-

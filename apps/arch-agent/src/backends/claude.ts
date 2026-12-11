@@ -80,4 +80,3 @@ export function requestUsage(model: string, u: any): Usage {
     const costUSD = (inputTokens * price.input + outputTokens * price.output + cacheReadInputTokens * price.cacheRead + cacheCreationInputTokens * price.cacheWrite) / 1e6;
     return { inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, costUSD };
 }
-

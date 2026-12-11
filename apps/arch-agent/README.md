@@ -228,7 +228,7 @@ npm run arch-agent -- eval --run out/artemis/<run 1> --run out/artemis/<run 2>
 | `--model <provider/id>`, `--thinking <level>` | Model (default `openrouter-env/openai/gpt-6-luna`; `claude-code/<model>` runs on the Claude Agent SDK) and thinking level (default `high` for `rules`, `medium` for reviewers) |
 | `--budget-usd <n>`, `--budget-tokens <n>` | Stop when the run's LLM cost or tokens reach the cap (defaults 1 and 40,000,000; for `claude-code` the cost is the SDK's API-equivalent estimate) |
 | `--out <dir>`, `--run-id <id>` | Output directory (default `out/<repo>/<run id>/`, git-ignored) |
-| `--resume` | `rules`, `analyze`: continue the interrupted run in `--out` (see [Durable runs](#durable-runs)); refused (exit code 2) when the journal is of another commit, model, reviewer interface or scope |
+| `--resume` | `rules`, `analyze`: continue the interrupted run in `--out` (see [Durable runs](#durable-runs)); refused (exit code 2) when the journal is of another commit, model, reviewer interface, scope, `--unit-lines` or dossier size (`--candidates`, `--pairs`, `--free-reads`) |
 | `--run <dir>` (repeatable), `--goldens <dir>` | `eval`: runs to score and the golden directory (default `analysis/goldens/<repo>`) |
 | `--phoenix <url>` | Phoenix collector (default `http://localhost:6006`) |
 
@@ -248,13 +248,13 @@ A run can be stopped anywhere (Ctrl-C, a crash, a killed process, the budget, a 
 **The harness interface** (`src/harness/types.ts`): a harness opens a session under a stable key (`review:<unit>`, `rules`, `map:mapper:<group>`, ...) and sends prompts under stable ids; the same key reopens the same session after a restart, an answered prompt is never sent again, and an interrupted one continues. Its implementations:
 
 - **pi-durable** (`src/harness/pi-durable.ts`, `@earendil-works/pi-durable` 1.9.1): commits every turn and tool call before it goes on, so a session continues from its last committed turn without asking the model again; a request the process died during is sent again once (and counted as lost, see below). tnil's tools are pi-durable tools (`replay: "safe"`), the spend comes from its generation hooks, the budget aborts the conversations, and compaction goes through `beforeCompact`.
-- **Claude Agent SDK** (`src/harness/claude.ts`): Claude Code persists the session under the id the journal holds; a prompt the process died during continues on the resumed session (`resume`) with one continuation message, so it costs one more request than pi-durable.
+- **Claude Agent SDK** (`src/harness/claude.ts`): Claude Code persists the session under the id the journal holds; a prompt the process died during continues on the resumed session (`resume`) with one continuation message that repeats the prompt, so it costs one more request than pi-durable.
 - The tests' **fake harness** (`apps/tnil/tests/fixtures/fake-llm/fake-harness.mjs`) is the reference of the interface.
 
 **The journal** appends one JSON line per event, before the next step starts (`appendFileSync`; a line a crash tore is skipped):
 
-- `meta` (commit, model, interface, scope: a resume against another is refused), `resume` (each resume, with what it restored);
-- `session`: a session key with the harness's id for it and what the stage needs to rebuild its state; `prompt`: a Claude prompt sent and answered;
+- `meta` (commit, model, interface, scope, unit and dossier size: a resume against another is refused), `resume` (each resume, with what it restored);
+- `session`: a session key with the harness's id for it and what the stage needs to rebuild its state; `ask`: each prompt a stage gives a session (a reopened session gets them again, in order); `prompt`: a prompt sent or answered by its harness;
 - `llm-start` and `llm`: each model request as it starts and as it ends, with its tokens and cost (both harnesses, compactions and Jev's filter calls too);
 - `tool`: each tool call that ran, by its call id, with its arguments and result; `read`, `rejected`: coverage reads and refused writes;
 - `unit`: each finished unit; `jev`: the filter's Jev answers; `pause`: a Claude plan limit.

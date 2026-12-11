@@ -1,8 +1,8 @@
 /**
  * Backend-neutral recording of agent sessions: OpenInference spans (Phoenix), the run's LLM calls with cost and the
- * budget, and the pipeline trace (pipeline-trace.ts). Both session backends feed it: pi sessions through the tracing
- * extension (tracing-extension.ts), Claude Agent SDK sessions through src/backends/claude.ts. So cost.json, the budget
- * stop, the Phoenix tree and the replay are the same whichever backend ran.
+ * budget, and the pipeline trace (pipeline-trace.ts). Both harnesses feed it: pi-durable sessions
+ * (src/harness/pi-durable.ts) and Claude Agent SDK sessions (src/harness/claude.ts). So cost.json, the budget stop, the
+ * Phoenix tree and the replay are the same whichever harness ran.
  *
  * Span tree:
  *   run (CHAIN, created by the CLI)
