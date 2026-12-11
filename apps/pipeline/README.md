@@ -34,8 +34,7 @@ python3 apps/pipeline/analyze.py /path/to/checkout
 | `--max-parallel-subagents <n>` | Cap on the LLM sessions of a stage running at once (default: each stage's own) |
 | `--trace` | Write the [pipeline trace](../pipeline-replay/README.md) `trace.jsonl` (every stage and every step of the lint aggregator, depgraph, arch-agent and arch-reference-agent, under one run id), send its spans to Phoenix (`--phoenix URL`, default `http://localhost:6006`; `--no-phoenix`; `--project NAME`, default `hackatum26-pipeline`) and pack the replay page `replay/index.html`. Needs `npm ci` in `apps/pipeline-replay` for the export and the page |
 | `--verbose` | Also print every stage's output to stderr, as `[stage] line` (without it only the warnings and stop reasons of the LLM stages) |
-| `--run-id <id>` | Id of the run, kept in `progress.json` (default `run-<UTC time>`) |
-| `--resume` | Continue the interrupted run in `--out` instead of replacing its results: stages it finished are kept, and an LLM stage it was in continues from its journal (arch-agent and arch-reference-agent `--resume`: finished units kept, the spend so far counted against `--budget-usd`). Refused (exit code 2) when there is no unfinished run, its process still runs, or the commit, the arguments (all but `--run-id`, `--verbose` and `--no-viewer`) or the configuration files differ |
+| `--resume` | Continue the interrupted run in `--out` instead of replacing its results: stages it finished are kept, and an LLM stage it was in continues from its journal (arch-agent and arch-reference-agent `--resume`: finished units kept, the spend so far counted against `--budget-usd`). A stage the budget or a Claude plan limit stopped (`partial`) continues too, with a higher `--budget-usd` if the budget stopped it. Refused (exit code 2) when there is no unfinished run, its process still runs, or the commit, the arguments (all but `--budget-usd`, `--verbose` and `--no-viewer`) or the configuration files differ |
 
 Clone with enough history for churn and hotspots (see [REFERENCE.md](../../REFERENCE.md)); `coverage.md` says when the clone's history is shorter than the analysed window.
 
@@ -80,8 +79,9 @@ The group loader `group-loader.js` does not run, since the pipeline does not pas
 | `agent/` | Rule-check findings and reviewer dossiers |
 | `reference/` | The arch-reference-agent run (`--reference`): `reference.md`, `ranked.json`, `ranked.md` |
 | `logs/` | Output of every stage |
-| `progress.json` | The run's id, commit, arguments, configuration hashes and the status of each stage (`started`, `done`), rewritten after every stage: what `--resume` continues from |
-| `agent/journal.jsonl`, `reference/journal.jsonl` | The LLM stages' journals: every model request with its cost as it ends, and each finished unit of work (see arch-agent's [Durable runs](../arch-agent/README.md#durable-runs)) |
+| `progress.json` | The run's id, commit, arguments, configuration hashes, the status of each stage (`started`, `done`, `partial`) and of the run (`running`, `done`, `stopped` when a stage ended partial), rewritten after every stage: what `--resume` continues from |
+| `agent/journal.jsonl`, `reference/journal.jsonl` | The LLM stages' journals: every model request, tool call, session and finished unit of work (see arch-agent's [Durable runs](../arch-agent/README.md#durable-runs)) |
+| `agent/sessions.sqlite`, `reference/sessions.sqlite` | pi-durable's store of the stages' agent sessions (pi models), for a resume mid-session |
 | `trace.jsonl`, `replay/` | With `--trace`: the event log and the replay page ([pipeline-replay](../pipeline-replay/README.md)) |
 
 ## Language support
