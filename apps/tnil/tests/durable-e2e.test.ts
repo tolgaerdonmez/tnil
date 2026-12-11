@@ -347,6 +347,18 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 assert.ok(c.requests().length <= base.requests + 2, `${c.requests().length} requests, baseline ${base.requests}`);
             });
 
+            test('D8 a prompt whose last answer reaches the budget is finished: the resume does not send it again', async () => {
+                const base = baselines.get(h)!;
+                const price = h === 'claude' ? 0.12 : 0.1;
+                // The budget is reached by the final answer of alpha's first prompt (its follow-up is one more request).
+                const c = newCase(h, (price * (base.alpha - 1.5)).toFixed(2));
+                assert.equal((await c.run()).code, 0);
+                assert.equal(c.requests().length, base.alpha - 1);
+                await resumeToEnd(c, ['--budget-usd', '5']);
+                assert.deepEqual(outputs(c), base.outputs);
+                assert.equal(c.requests().length, base.requests, JSON.stringify(c.requests()));
+            });
+
             test('D2/D15 a review the resume continues is ranked again by the reference swarm; its other phases are kept', async () => {
                 const price = h === 'claude' ? 0.12 : 0.1;
                 const c = newCase(h, (price * 3.5).toFixed(2));

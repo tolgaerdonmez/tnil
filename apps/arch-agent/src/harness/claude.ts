@@ -106,6 +106,7 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
         const fire = (e: any) => { for (const f of subscribers) { try { f(e); } catch { /* a logger must not stop the session */ } } };
         let abort = new AbortController();
         let interrupted = false;
+        let answered = false;
         let q: any = null;
         let inbox: Inbox | null = null;
         let loop: Promise<void> | null = null;
@@ -203,6 +204,7 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
                 const { model } = request;
                 const [row] = usageDelta({}, { [model]: requestUsage(model, { ...request.usage, ...final }) });
                 request = null;
+                answered = e.delta?.stop_reason === 'end_turn';
                 record(row ?? { model, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }, e.delta?.stop_reason === 'tool_use' ? 'toolUse' : 'stop', true);
             }
         };
@@ -279,6 +281,7 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
             callTools = [];
             request = null;
             interrupted = false;
+            answered = false;
             inbox!.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null });
         });
 
@@ -310,7 +313,8 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
                         await Promise.allSettled(running);
                         rec.settled(key, replyText);
                     }
-                    const paused = interrupted || gate.asking;
+                    const finished = answered && r.subtype === 'success' && !r.is_error;
+                    const paused = !finished && (interrupted || gate.asking);
                     if (!paused) {
                         if (r.subtype === 'error_during_execution' || (r.subtype === 'success' && r.is_error)) {
                             if (getRun().budgetExceeded) return;

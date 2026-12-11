@@ -58,6 +58,7 @@ export function query({ prompt, options }) {
             save();
             interrupted = false;
             let stop = 'success';
+            let answered = false;
             for (let step = 0; step < 100 && !interrupted; step++) {
                 const r = respond(history);
                 if (hangs(r.unit)) await never();
@@ -82,14 +83,14 @@ export function query({ prompt, options }) {
                 emit({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: calls.length ? 'tool_use' : 'end_turn' }, usage: { output_tokens: u.output ?? 0 } } });
                 emit({ type: 'assistant', message: { content: [...(r.text ? [{ type: 'text', text: r.text }] : []), ...calls.map((c) => ({ type: 'tool_use', id: c.id, name: `mcp__tnil__${c.name}`, input: c.args }))] } });
                 await new Promise((res) => setImmediate(res));
-                if (!calls.length) break;
+                if (!calls.length) { answered = true; break; }
                 for (const c of calls) {
                     const res = await tools.get(c.name).handler(c.args, { _meta: { 'claudecode/toolUseId': c.id } });
                     history.push({ role: 'tool', id: c.id, text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError });
                     save();
                 }
             }
-            emit({ type: 'result', subtype: interrupted ? 'error_during_execution' : stop, is_error: stop !== 'success', result: 'done', num_turns: 1, modelUsage: structuredClone(totals) });
+            emit({ type: 'result', subtype: interrupted && !answered ? 'error_during_execution' : stop, is_error: stop !== 'success', result: 'done', num_turns: 1, modelUsage: structuredClone(totals) });
         }
         done = true;
         wake?.();
