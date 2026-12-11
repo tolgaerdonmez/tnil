@@ -1,0 +1,12 @@
+[extend]
+useDefault = true
+
+# The Ed25519 *public* key that verifies the signature on .cylinder/secrets.manifest. The README
+# publishes it so that colleagues can trust the store; it cannot sign or decrypt anything.
+[[allowlists]]
+description = "cylinder owner public key in .cylinder/README.md"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^\.cylinder/README\.md$''']
+regexTarget = "secret"
+regexes = ['''^41643c5e4da3137b39c9aa85f4d09aadaf25563c2a216ce4e92de100866b15cc$''']
