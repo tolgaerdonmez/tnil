@@ -67,6 +67,8 @@ export default function arcRefExtension(pi: any) {
     // ---- orchestrator ---------------------------------------------------------------------------------
     pi.registerTool({
         name: 'dispatch_mappers', label: 'Dispatch the map subagents',
+        // It runs the mappers: a resume restores them from the map phase's groups.json and journal, never by running it again.
+        replay: false,
         description: 'Start one map subagent per group, all in parallel, and wait for them. Give exactly the required number of groups; every module in exactly one group, each with a brief. Returns only the path of each group\'s notes file and its status: you never see what the subagents write.',
         parameters: Type.Object({
             groups: Type.Array(Type.Object({

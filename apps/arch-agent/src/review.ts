@@ -11,10 +11,13 @@ import path from 'node:path';
 import { context, trace } from '@opentelemetry/api';
 import type { Analysis, FileRec } from './analysis.ts';
 import { fileWeight } from './coverage.ts';
-import { checkBudget, nextEvidenceId, type RunState, type Unit } from './run-state.ts';
+import { nextEvidenceId, type RunState, type Unit } from './run-state.ts';
 import { DOSSIER_TOOLS, REVIEW_TOOLS } from './extension.ts';
 import { dossierText, explorePrompt, openCandidates, statusLine, type Dossier } from './dossier.ts';
 import { APP, newSession, type CompactionOptions } from './session.ts';
+import { replayJournal, scopeOf } from './harness/common.ts';
+import { crashPoint } from './crash.ts';
+import archAgentExtension from './extension.ts';
 import { emit, spanId } from './pipeline-trace.ts';
 
 /** Units of at most `maxLines` code lines: whole modules, large modules split by layer (and a large layer by path). */
@@ -94,7 +97,10 @@ export async function runReview(run: RunState, units: Unit[], opts: { runtime: a
         for (let u = queue.shift(); u; u = queue.shift()) {
             if (run.budgetExceeded) { results.push({ unit: u.id, status: `skipped: ${run.budgetExceeded}`, followUps: 0 }); continue; }
             const dossier = run.interface === 'dossier' ? run.dossiers?.get(u.id) : undefined;
-            const session = await newSession({ runtime: opts.runtime, model: opts.model, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: dossier ? DOSSIER_TOOLS : REVIEW_TOOLS, compaction: opts.compaction });
+            const key = `${scopeOf(run)}:${u.id}`;
+            run.units.set(key, u);
+            run.sessions.set(key, { agent: `reviewer:${u.id}` });
+            const session = await newSession({ key, state: { unit: u.id }, runtime: opts.runtime, model: opts.model, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: dossier ? DOSSIER_TOOLS : REVIEW_TOOLS, compaction: opts.compaction });
             const id = session.sessionId;
             run.units.set(id, u);
             run.sessions.set(id, { agent: `reviewer:${u.id}` });
@@ -104,26 +110,20 @@ export async function runReview(run: RunState, units: Unit[], opts: { runtime: a
             let status = 'done', followUps = 0;
             try {
                 if (dossier) {
-                    // The dossier is evidence like a tool result: its lines can be cited.
-                    const asEvidence = (o: { text(): string; paths: Set<string>; locs: Set<string> }, what: string) => {
-                        const eid = nextEvidenceId(run), text = o.text();
-                        run.evidence.set(eid, { id: eid, tool: 'dossier', args: { unit: u!.id, part: what }, sessionId: id, paths: o.paths, lines: o.locs, chars: text.length });
-                        return `evidence_id: ${eid}\n${text}`;
-                    };
-                    await session.prompt(asEvidence(dossierText(run, u, dossier), 'candidates'));
+                    await session.prompt(dossierEvidence(run, id, u, dossier, 'candidates'), 'dossier');
                     while (followUps < 2 && !run.budgetExceeded && openCandidates(dossier).length) {
                         followUps++;
-                        await session.prompt(`${statusLine(dossier)} Give each of them a verdict with record_verdict (confirmed with the lines, or rejected with the reason), then reply.`);
+                        await session.prompt(`${statusLine(dossier)} Give each of them a verdict with record_verdict (confirmed with the lines, or rejected with the reason), then reply.`, `verdicts-${followUps}`);
                     }
                     // The stop rule's second half: one exploration round over files no signal named.
                     dossier.phase = 'explore';
-                    if (!run.budgetExceeded && dossier.freeReads > dossier.other.size) await session.prompt(asEvidence(explorePrompt(run, dossier), 'exploration'));
-                } else await session.prompt(unitPrompt(run, u));
+                    if (!run.budgetExceeded && dossier.freeReads > dossier.other.size) await session.prompt(dossierEvidence(run, id, u, dossier, 'exploration'), 'explore');
+                } else await session.prompt(unitPrompt(run, u), 'unit');
                 while (!dossier && followUps < 2 && !run.budgetExceeded && run.coverage!.of(u.files).weighted < run.coverageTarget) {
                     followUps++;
                     const next = run.coverage!.nextToRead(u.files, 10).map((x) => `- ${x.f.path} (${(x.w * 100).toFixed(1)}% of the weight)`).join('\n');
                     const c = run.coverage!.of(u.files);
-                    await session.prompt(`Your weighted coverage is ${(c.weighted * 100).toFixed(1)}%, below the target of ${(run.coverageTarget * 100).toFixed(0)}%. Read these files next, record any problems you confirm, then reply:\n${next}`);
+                    await session.prompt(`Your weighted coverage is ${(c.weighted * 100).toFixed(1)}%, below the target of ${(run.coverageTarget * 100).toFixed(0)}%. Read these files next, record any problems you confirm, then reply:\n${next}`, `coverage-${followUps}`);
                 }
             } catch (e) { status = `error: ${(e as Error).message}`; console.error(`reviewer ${u.id}:`, e); }
             if (run.budgetExceeded) status = `stopped: ${run.budgetExceeded}`;
@@ -131,7 +131,10 @@ export async function runReview(run: RunState, units: Unit[], opts: { runtime: a
             const verdicts = dossier ? `, candidates ${dossier.candidates.filter((x) => x.verdict === 'confirmed').length} confirmed / ${dossier.candidates.filter((x) => x.verdict === 'rejected').length} rejected / ${openCandidates(dossier).length} open, ${dossier.other.size} other files read` : '';
             console.log(`  unit ${u.id}: ${status}${verdicts}, weighted ${(c.weighted * 100).toFixed(0)}%, lines ${(c.lineShare * 100).toFixed(0)}%, ${run.findings.filter((f) => f.unit === u!.id).length} findings`);
             results.push({ unit: u.id, status, followUps });
-            if (status === 'done') run.journal?.append(unitRecord(run, u, id, dossier, followUps));
+            if (status === 'done') {
+                run.journal?.append({ t: 'unit', scope: scopeOf(run), id: u.id, status: 'done', session: id, followUps });
+                crashPoint('unit_done');
+            }
             emit({ kind: 'point', phase: 'review', action: 'unit.done', parent_id: spanId(phase), target: u.id, target_kind: 'unit', status: status === 'done' ? 'ok' : 'error', result: { status, followUps, findings: run.findings.filter((f) => f.unit === u!.id).length, confirmed: dossier?.candidates.filter((x) => x.verdict === 'confirmed').length, rejected: dossier?.candidates.filter((x) => x.verdict === 'rejected').length, open: dossier ? openCandidates(dossier).length : undefined } });
             session.dispose();
         }
@@ -146,56 +149,57 @@ export async function runReview(run: RunState, units: Unit[], opts: { runtime: a
 /** A unit restored from the journal. */
 export interface RestoredUnit { followUps: number }
 
-/** The journal record of a finished unit: its findings, its dossier's verdicts and reading, the evidence its session saw. */
-export function unitRecord(run: RunState, u: Unit, sessionId: string, dossier: Dossier | undefined, followUps: number) {
-    return {
-        t: 'unit' as const, scope: run.journalScope ?? 'review', id: u.id, status: 'done', session: sessionId, followUps,
-        findings: run.findings.filter((f) => f.unit === u.id && f.origin !== 'rule-check'),
-        dossier: dossier ? { phase: dossier.phase, refused: dossier.refused, other: [...dossier.other], candidates: dossier.candidates.map((c) => ({ id: c.id, verdict: c.verdict ?? null, reason: c.reason ?? null, findings: c.findings })) } : null,
-        evidence: [...run.evidence.values()].filter((e) => e.sessionId === sessionId).map((e) => ({ ...e, paths: [...e.paths], lines: [...e.lines] })),
-    };
+/**
+ * The dossier (or its exploration round) is evidence like a tool result: its lines can be cited. It is registered like a
+ * tool call (journaled under a stable call id), so a resume replays it in its place and a unit that continues does not
+ * register it twice.
+ */
+function dossierEvidence(run: RunState, key: string, u: Unit, dossier: Dossier, what: 'candidates' | 'exploration'): string {
+    const o = what === 'candidates' ? dossierText(run, u, dossier) : explorePrompt(run, dossier);
+    const text = o.text();
+    const callId = `${key}:dossier:${what}`;
+    const prior = run.journal?.tool(scopeOf(run), callId);
+    if (prior) return `evidence_id: ${prior.result.details.evidenceId}\n${text}`;
+    const eid = nextEvidenceId(run);
+    run.evidence.set(eid, { id: eid, tool: 'dossier', args: { unit: u.id, part: what }, sessionId: key, paths: o.paths, lines: o.locs, chars: text.length });
+    run.journal?.append({ t: 'tool', scope: scopeOf(run), session: key, callId, name: '@dossier', args: { unit: u.id, part: what }, result: { content: [], details: { evidenceId: eid } }, isError: false });
+    return `evidence_id: ${eid}\n${text}`;
+}
+
+/** The pseudo tool of a journaled dossier registration, for the replay. */
+function dossierTool(run: RunState, units: Unit[]) {
+    return (pi: any) => pi.registerTool({
+        name: '@dossier', description: 'dossier evidence (journal replay only)', parameters: {},
+        execute: async (_id: string, p: any, _s: unknown, _u: unknown, ctx: any) => {
+            const u = units.find((x) => x.id === p.unit);
+            const d = u && run.dossiers?.get(u.id);
+            if (!u || !d) return {};
+            if (p.part === 'exploration') d.phase = 'explore';
+            const o = p.part === 'candidates' ? dossierText(run, u, d) : explorePrompt(run, d);
+            const eid = nextEvidenceId(run);
+            run.evidence.set(eid, { id: eid, tool: 'dossier', args: { unit: u.id, part: p.part }, sessionId: ctx.sessionManager.getSessionId(), paths: o.paths, lines: o.locs, chars: o.text().length });
+            return {};
+        },
+    });
 }
 
 /**
- * Restores a review from the run journal (--resume): every LLM call (so the spend counts against the budget again), the
- * reads (coverage), the refused writes, and each finished unit's findings, verdicts, reading and evidence. Call it after
- * the dossiers are built and run.coverage exists. Returns the finished units; the others are reviewed from the start.
+ * Restores a review from the run journal (--resume) by replaying it (src/harness/common.ts): every LLM call (so the
+ * spend counts against the budget again), every tool call and dossier registration in order (evidence, reads, verdicts,
+ * findings, refused writes), and the reviewer sessions. Call it after the dossiers are built and run.coverage exists.
+ * Returns the finished units, which are not reviewed again; a unit that was interrupted continues its session.
  */
-export function restoreReview(run: RunState, units: Unit[]): Map<string, RestoredUnit> {
-    const j = run.journal;
-    const done = new Map<string, RestoredUnit>();
-    if (!j) return done;
-    const scope = run.journalScope ?? 'review';
-    for (const r of j.records(scope)) {
-        if (r.t === 'llm') run.llmCalls.push(r.call);
-        else if (r.t === 'read') run.coverage?.record(r.path, r.start, r.end);
-        else if (r.t === 'rejected') run.rejected.push(r.entry);
-    }
+export async function restoreReview(run: RunState, units: Unit[]) {
     const byId = new Map(units.map((u) => [u.id, u]));
-    for (const [id, r] of j.units(scope)) {
-        const u = byId.get(id);
-        if (!u || r.status !== 'done') continue;
-        run.units.set(r.session, u);
-        run.sessions.set(r.session, { agent: `reviewer:${id}` });
-        for (const e of r.evidence ?? []) run.evidence.set(e.id, { ...e, paths: new Set(e.paths), lines: new Set(e.lines) });
-        run.findings.push(...(r.findings ?? []));
-        const d = run.dossiers?.get(id);
-        if (d && r.dossier) {
-            d.phase = r.dossier.phase;
-            d.refused = r.dossier.refused;
-            d.other = new Set(r.dossier.other);
-            for (const c of r.dossier.candidates) {
-                const x = d.candidates.find((y) => y.id === c.id);
-                if (!x) continue;
-                if (c.verdict) x.verdict = c.verdict; else delete x.verdict;
-                if (c.reason) x.reason = c.reason; else delete x.reason;
-                x.findings = [...c.findings];
-            }
-        }
-        done.set(id, { followUps: r.followUps ?? 0 });
-    }
-    checkBudget(run);
-    return done;
+    const restored = await replayJournal(run, [archAgentExtension, dossierTool(run, units)], (r) => {
+        const u = byId.get(String(r.state?.unit));
+        if (!u) return;
+        run.units.set(r.key, u);
+        run.sessions.set(r.key, { agent: `reviewer:${u.id}` });
+    });
+    const done = new Map<string, RestoredUnit>();
+    for (const [id, r] of restored.units) if (byId.has(id) && r.status === 'done') done.set(id, { followUps: r.followUps ?? 0 });
+    return { done, restored };
 }
 
 export const prompt = (name: string) => readFileSync(path.join(APP, 'prompts', name), 'utf8');

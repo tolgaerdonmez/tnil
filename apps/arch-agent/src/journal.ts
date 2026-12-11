@@ -4,27 +4,38 @@
  *
  * One file per output directory (journal.jsonl). Every record has a type (t) and a scope: arch-agent's review (or rules),
  * or the phase of the reference swarm.
- *   meta      what the stage runs on (commit, model, ...); a resume against another one is refused
- *   llm       one finished LLM request with its tokens and cost, the moment it ends
- *   read      a read_file range (review coverage)
- *   rejected  a write a validator refused
- *   unit      one finished unit of work with what it produced: a reviewer's unit (findings, verdicts, evidence), a mapper's
- *             group (its notes file), an assign job (its assignments)
- *   jev       one Jev answer of the filter phase
+ *   meta       what the stage runs on (commit, model, harness, ...); a resume against another one is refused
+ *   resume     one resume of the scope (its count numbers the continuation prompts a resume sends)
+ *   session    an agent session opened under a stable key, with the harness's own id for it and what the stage needs
+ *              to rebuild its state (the unit, the role)
+ *   prompt     a prompt of a session sent (status sent) or answered (done), by its stable request id
+ *   llm-start  a model request started (a request that starts and never ends is a lost request)
+ *   llm        one finished LLM request with its tokens and cost, the moment it ends
+ *   tool       one tool call that ran, by its call id, with its arguments and result: resume replays these in order to
+ *              rebuild the stage's state, and a call the harness delivers again gets the stored result (exactly once)
+ *   read       a read_file range (review coverage)
+ *   rejected   a write a validator refused
+ *   unit       one finished unit of work: a reviewer's unit, a mapper's group (its notes file), an assign job
+ *   jev        one Jev answer of the filter phase
+ *   pause      the stage stopped for a reason a resume can clear (budget, a Claude plan limit)
  *
  * Lines are written with appendFileSync, so a record is on disk before the next step starts; a line a crash tore is
- * skipped when the journal is read. A request that was in flight when the process died is not in it: its cost never
- * reached tnil.
+ * skipped when the journal is read.
  */
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 export const JOURNAL_FILE = 'journal.jsonl';
 
-export interface JournalRecord { t: 'meta' | 'llm' | 'read' | 'rejected' | 'unit' | 'jev'; scope: string; [k: string]: any }
+export type RecordType = 'meta' | 'resume' | 'session' | 'prompt' | 'llm-start' | 'llm' | 'tool' | 'read' | 'rejected' | 'unit' | 'jev' | 'pause';
+export interface JournalRecord { t: RecordType; scope: string; [k: string]: any }
 
 export class Journal {
     readonly file: string;
+    /** While true (a resume replays the journal), appends are dropped: the replayed steps are in the journal already. */
+    muted = false;
+    private cache: JournalRecord[] | null = null;
+    private tools = new Map<string, JournalRecord>();
 
     /** The journal of `dir`; a torn last line (a crash mid-write) is closed off, so the next record starts on its own line. */
     constructor(dir: string) {
@@ -39,29 +50,42 @@ export class Journal {
         }
     }
 
+    private load(): JournalRecord[] {
+        if (this.cache) return this.cache;
+        const out: JournalRecord[] = [];
+        if (existsSync(this.file)) {
+            for (const line of readFileSync(this.file, 'utf8').split('\n')) {
+                if (!line.trim()) continue;
+                let r: JournalRecord;
+                try { r = JSON.parse(line); } catch { continue; }
+                if (!r || typeof r !== 'object' || typeof r.t !== 'string') continue;
+                out.push(r);
+            }
+        }
+        this.cache = out;
+        this.tools = new Map(out.filter((r) => r.t === 'tool').map((r) => [`${r.scope}\u0000${r.callId}`, r]));
+        return out;
+    }
+
     /** Starts over: drops the records of `scope`, or every record. */
     reset(scope?: string): void {
-        if (scope === undefined) { rmSync(this.file, { force: true }); return; }
-        if (!existsSync(this.file)) return;
-        writeFileSync(this.file, this.records().filter((r) => r.scope !== scope).map((r) => JSON.stringify(r) + '\n').join(''));
+        if (scope === undefined) { rmSync(this.file, { force: true }); this.cache = []; this.tools.clear(); return; }
+        const keep = this.load().filter((r) => r.scope !== scope);
+        writeFileSync(this.file, keep.map((r) => JSON.stringify(r) + '\n').join(''));
+        this.cache = null;
     }
 
     append(r: JournalRecord): void {
+        if (this.muted) return;
+        const all = this.load();
         appendFileSync(this.file, JSON.stringify(r) + '\n');
+        all.push(r);
+        if (r.t === 'tool') this.tools.set(`${r.scope}\u0000${r.callId}`, r);
     }
 
     /** The records, oldest first, of one scope and type when given. */
-    records(scope?: string, t?: JournalRecord['t']): JournalRecord[] {
-        if (!existsSync(this.file)) return [];
-        const out: JournalRecord[] = [];
-        for (const line of readFileSync(this.file, 'utf8').split('\n')) {
-            if (!line.trim()) continue;
-            let r: JournalRecord;
-            try { r = JSON.parse(line); } catch { continue; }
-            if (!r || typeof r !== 'object' || typeof r.t !== 'string') continue;
-            if ((scope === undefined || r.scope === scope) && (t === undefined || r.t === t)) out.push(r);
-        }
-        return out;
+    records(scope?: string, t?: RecordType): JournalRecord[] {
+        return this.load().filter((r) => (scope === undefined || r.scope === scope) && (t === undefined || r.t === t));
     }
 
     /** The finished units of a scope by id (a later record of the same id wins). */
@@ -69,15 +93,32 @@ export class Journal {
         return new Map(this.records(scope, 'unit').map((r) => [String(r.id), r]));
     }
 
-    /** What the scope's spend was so far: the sum of its LLM calls' cost. */
-    spent(scope?: string): number {
-        return this.records(scope, 'llm').reduce((s, r) => s + (Number(r.call?.cost) || 0), 0);
+    /** The tool call `callId` of a scope when it ran before. */
+    tool(scope: string, callId: string): JournalRecord | undefined {
+        this.load();
+        return this.tools.get(`${scope}\u0000${callId}`);
+    }
+
+    /** The latest session record of a key. */
+    session(scope: string, key: string): JournalRecord | undefined {
+        return this.records(scope, 'session').filter((r) => r.key === key).at(-1);
+    }
+
+    /** The status of a prompt by request id: done, sent, or undefined (never sent). */
+    prompt(scope: string, id: string): 'done' | 'sent' | undefined {
+        const rs = this.records(scope, 'prompt').filter((r) => r.id === id);
+        return rs.some((r) => r.status === 'done') ? 'done' : rs.length ? 'sent' : undefined;
+    }
+
+    /** How often the scope was resumed so far. */
+    resumes(scope: string): number {
+        return this.records(scope, 'resume').length;
     }
 }
 
 /**
- * Checks a resumed stage against the meta record it started with: the same commit, model, ... Returns what differs,
- * or [] (also when the journal has no meta record yet). Writes the meta record when there is none.
+ * Checks a resumed stage against the meta record it started with: the same commit, model, harness, ... Returns what
+ * differs, or [] (also when the journal has no meta record yet). Writes the meta record when there is none.
  */
 export function checkMeta(j: Journal, scope: string, meta: Record<string, unknown>): string[] {
     const prev = j.records(scope, 'meta').at(-1);

@@ -6,7 +6,8 @@
  * must cite those ids. The only writes are record_registry (rules step: the draft rule registry) and record_finding
  * (review step), which validate their input and write fixed files under the run's output directory.
  */
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+/** The part of pi's extension API the tools use (src/backends/tool-bridge.ts collects them for every harness). */
+type ExtensionAPI = { registerTool(tool: any): void; on(event: string, fn: (...a: any[]) => any): void };
 import { Type } from 'typebox';
 import { addRejected, getRun, nextEvidenceId, recordRead, writeJson, type RunState } from './run-state.ts';
 import * as T from './tools.ts';

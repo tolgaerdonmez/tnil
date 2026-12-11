@@ -93,6 +93,10 @@ export interface RunState {
     journal?: Journal;
     /** The scope of this run's journal records: review, rules, or a phase of the reference swarm. */
     journalScope?: string;
+    /** This process continues an interrupted run (--resume): the harness reopens its store instead of starting over. */
+    resumed?: boolean;
+    /** Model requests of the stage's attempts that started and never finished (an interruption cut them off). */
+    lostRequests?: number;
 }
 
 const KEY = Symbol.for('hackatum26.arch-agent.run');
@@ -109,10 +113,13 @@ export function getRun(): RunState {
 
 const scopeOf = (run: RunState) => run.journalScope ?? run.mode;
 
-/** Adds one finished LLM call to the run and to its journal, so its cost counts again after a resume. */
-export function addLlmCall(run: RunState, call: LlmCall): void {
+/**
+ * Adds one finished LLM call to the run and to its journal, so its cost counts again after a resume. `request`: a model
+ * request of a session, which a journaled llm-start opened (src/harness/common.ts counts the ones that never ended).
+ */
+export function addLlmCall(run: RunState, call: LlmCall, request = false): void {
     run.llmCalls.push(call);
-    run.journal?.append({ t: 'llm', scope: scopeOf(run), call });
+    run.journal?.append({ t: 'llm', scope: scopeOf(run), call, ...(request ? { req: true } : {}) });
 }
 
 /** Records a refused write (rejected.json), in the journal too. */

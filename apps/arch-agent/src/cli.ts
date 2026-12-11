@@ -19,7 +19,9 @@ import { isReview, rank } from './rank.ts';
 import { planUnits, prompt, restoreReview, runReview, type RestoredUnit } from './review.ts';
 import { setRun, totals, type RunState } from './run-state.ts';
 import { checkMeta, Journal } from './journal.ts';
-import { APP, DEFAULT_MODEL, modelRuntime, newSession } from './session.ts';
+import { APP, DEFAULT_MODEL, closeHarnesses, modelRuntime, newSession } from './session.ts';
+import { lostRequests, replayJournal } from './harness/common.ts';
+import archAgentExtension from './extension.ts';
 import { openRouterConcurrency } from './openrouter.ts';
 import { RULES_TOOLS } from './extension.ts';
 import { initTracing } from './tracing.ts';
@@ -125,7 +127,7 @@ const dossierOpts = { files: Math.floor(num('candidates', 0)), pairs: Math.floor
 
 if (command === 'eval') { runEval(); process.exit(0); }
 if (!args.graph) { console.log(USAGE); process.exit(2); }
-if (args.resume && command !== 'analyze') { console.error('--resume continues an interrupted analyze run'); process.exit(2); }
+if (args.resume && command === 'eval') { console.error('--resume continues an interrupted rules or analyze run'); process.exit(2); }
 if (args.resume && !args.out) { console.error('--resume needs --out <the interrupted run\'s directory>'); process.exit(2); }
 
 const analysis = new Analysis({ graphDir: args.graph, repoDir: args.repo, ignoreFile: tnil.ignoreFile, modulesFile: tnil.modulesFile });
@@ -151,8 +153,9 @@ const journal = new Journal(outDir);
 if (!args.resume) journal.reset();
 run.journal = journal;
 run.journalScope = command === 'rules' ? 'rules' : 'review';
-if (command === 'analyze' && !args['no-review']) {
-    const differs = checkMeta(journal, 'review', { commit: analysis.commit, model: args.model, interface: run.interface, scope: scopeText });
+run.resumed = !!args.resume;
+if (command === 'rules' || !args['no-review']) {
+    const differs = checkMeta(journal, run.journalScope, { commit: analysis.commit, model: args.model, interface: command === 'rules' ? null : run.interface, scope: scopeText });
     if (differs.length) { console.error(`--resume: the interrupted run in ${outDir} differs: ${differs.join('; ')}; run without --resume to start over`); process.exit(2); }
 }
 
@@ -177,6 +180,8 @@ try {
     status = `error: ${(e as Error).message}`;
     console.error(e);
 } finally {
+    await closeHarnesses();
+    run.lostRequests = lostRequests(run);
     if (run.budgetExceeded) status = `stopped: ${run.budgetExceeded}`;
     // A run that stopped early or left a unit unreviewed is not a clean result.
     if (status !== 'finished' || ((extra.review ?? []) as any[]).some((r) => r.status !== 'done')) process.exitCode = 1;
@@ -196,12 +201,16 @@ async function deriveRules() {
     const { runtime, model } = await modelRuntime(args.model!);
     const system = prompt('rules.md').replaceAll('{{scope}}', scopeText).replaceAll('{{budget}}', `$${run.budget.usd}`)
         .replaceAll('{{rubric}}', readFileSync(path.join(APP, 'rubric', 'styles.md'), 'utf8'));
-    const session = await newSession({ runtime, model, thinking: args.thinking ?? 'high', systemPrompt: system, tools: RULES_TOOLS, compaction });
-    run.rootSessionId = session.sessionId;
-    run.sessions.set(session.sessionId, { agent: 'rule-deriver' });
+    if (args.resume) {
+        const r = await replayJournal(run, [archAgentExtension], (s) => run.sessions.set(s.key, { agent: 'rule-deriver' }));
+        resumedLine(0, r);
+    }
+    run.rootSessionId = 'rules';
+    run.sessions.set('rules', { agent: 'rule-deriver' });
+    const session = await newSession({ key: 'rules', runtime, model, thinking: args.thinking ?? 'high', systemPrompt: system, tools: RULES_TOOLS, compaction });
     session.subscribe((e: any) => { if (e.type === 'tool_execution_start') console.log(`  [rules] ${e.toolName} ${JSON.stringify(e.args).slice(0, 140)}`); });
-    await session.prompt(`Derive the rule registry of ${analysis.repoName} at ${analysis.commit.slice(0, 10)} for: ${scopeText}.`);
-    if (!run.registry && !run.budgetExceeded) await session.prompt('You have not recorded the registry yet. Call record_registry with every style and rule, then reply.');
+    await session.prompt(`Derive the rule registry of ${analysis.repoName} at ${analysis.commit.slice(0, 10)} for: ${scopeText}.`, 'derive');
+    if (!run.registry && !run.budgetExceeded) await session.prompt('You have not recorded the registry yet. Call record_registry with every style and rule, then reply.', 'record');
     session.dispose();
     if (!run.registry) throw new Error('no registry was recorded');
     const header = `# Architecture rule registry of ${analysis.repoName} (${scopeText}), derived by arch-agent rules (${model.provider}/${model.id}) at ${analysis.commit.slice(0, 10)}.\n# Review every rule, then set reviewed: true. Format: apps/arch-agent/README.md ("Rule registry").\n`;
@@ -274,12 +283,21 @@ async function analyze() {
     const concurrency = await openRouterConcurrency([args.model!], opts.concurrency, { budgetUsd: opts.budgetUsd });
     let done = new Map<string, RestoredUnit>();
     if (args.resume) {
-        done = restoreReview(run, units);
+        const r = await restoreReview(run, units);
+        done = r.done;
+        resumedLine(done.size, r.restored);
         console.log(`resume: ${done.size} of ${units.length} units finished before the interruption; $${totals(run).cost.toFixed(4)} of the $${run.budget.usd} budget spent before${run.budgetExceeded ? ` (stopped: ${run.budgetExceeded})` : ''}`);
-        extra.resumed = { units: done.size, spentBefore: +totals(run).cost.toFixed(6) };
     }
     extra.review = await runReview(run, units, { runtime, model, thinking: args.thinking ?? 'medium', concurrency, systemPrompt: system, compaction, done });
     for (const k of [...run.units.keys()]) if (k.startsWith('planned:') && [...run.units.values()].filter((u) => u.id === run.units.get(k)!.id).length > 1) run.units.delete(k);
+}
+
+/** What a resume restored (D16): one line, the run's resumed entry, a pipeline trace event. */
+function resumedLine(units: number, r: { sessions: number; toolCalls: number; spentBefore: number; lost: number }) {
+    const sessions = Math.max(0, r.sessions - units);
+    console.log(`resumed: ${units} units, ${sessions} sessions continued, ${r.toolCalls} tool calls replayed, $${r.spentBefore.toFixed(4)} spent before${r.lost ? `, ${r.lost} requests lost to the interruption` : ''}`);
+    extra.resumed = { units, sessions, toolCalls: r.toolCalls, spentBefore: +r.spentBefore.toFixed(6), lostRequests: r.lost };
+    emit({ kind: 'point', phase: 'run', action: 'run.resumed', parent_id: spanId(run.rootSpan) ?? null, result: { resumed: true, ...(extra.resumed as object) } });
 }
 
 function loadLint(file: string): Map<string, LintFinding[]> {

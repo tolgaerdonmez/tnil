@@ -19,7 +19,8 @@ import { defaultRegistryPath, loadRegistry } from '../../arch-agent/src/registry
 import { costSummary } from '../../arch-agent/src/report.ts';
 import { addLlmCall, checkBudget, setRun } from '../../arch-agent/src/run-state.ts';
 import { Journal } from '../../arch-agent/src/journal.ts';
-import { DEFAULT_MODEL, modelRuntime, newSession } from '../../arch-agent/src/session.ts';
+import { DEFAULT_MODEL, closeHarnesses, modelRuntime, newSession } from '../../arch-agent/src/session.ts';
+import { replayJournal } from '../../arch-agent/src/harness/common.ts';
 import { openRouterConcurrency } from '../../arch-agent/src/openrouter.ts';
 import { initTracing } from '../../arch-agent/src/tracing.ts';
 import { closeTrace, emit, pipelineParent, rootContext, setTraceComponent, setTraceRunId, spanId } from '../../arch-agent/src/pipeline-trace.ts';
@@ -128,13 +129,12 @@ async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Recor
     setRun(run);
     run.journal = journal;
     run.journalScope = name;
+    run.resumed = resume;
     if (!resume) journal.reset(name);
     else {
-        // The spend of the interrupted attempt counts again: the phase's budget holds across the resume.
-        for (const r of journal.records(name)) {
-            if (r.t === 'llm') run.llmCalls.push(r.call);
-            else if (r.t === 'rejected') run.rejected.push(r.entry);
-        }
+        // The spend of the interrupted attempt counts again: the phase's budget holds across the resume. The sessions and
+        // their tool calls are replayed when the phase opens its first session (session() below), once its own state exists.
+        for (const r of journal.records(name)) if (r.t === 'llm') run.llmCalls.push(r.call);
         if (run.llmCalls.length) console.log('phase ' + name + ': resumed, $' + run.llmCalls.reduce((s, c) => s + c.cost, 0).toFixed(4) + ' spent before the interruption');
         checkBudget(run);
     }
@@ -164,11 +164,29 @@ async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Recor
 /** --max-parallel-subagents: a cap on the sessions of one pool running at once (mappers, assigners). */
 const maxParallel = args['max-parallel-subagents'] === undefined ? Infinity : Math.floor(num('max-parallel-subagents', 1));
 
-async function session(run: RefRun, role: Role, label: string, modelId: string, thinking: string, system: string, parent: any, st: Partial<ReturnType<typeof newSessionState>> = {}) {
+/** Phases whose journal was replayed in this process (once, before the phase's first session). */
+const replayed = new Set<string>();
+
+/**
+ * Opens a session of the phase under the stable key `<phase>:<id>` (id: the label unless given). On a resume, the phase's
+ * first session replays its journal first (src/harness/common.ts): every session's state and every tool call, so a
+ * session that continues sees what it recorded before the interruption.
+ */
+async function session(run: RefRun, role: Role, label: string, modelId: string, thinking: string, system: string, parent: any, st: Partial<ReturnType<typeof newSessionState>> = {}, id = label) {
+    const scope = run.journalScope ?? 'swarm';
+    if (resume && !replayed.has(scope)) {
+        replayed.add(scope);
+        const r = await replayJournal(run, [arcRefExtension], (x) => {
+            run.ref.sessions.set(x.key, newSessionState(x.state.role, x.state.st ?? {}));
+            run.sessions.set(x.key, { agent: x.state.label });
+        }, { llm: false });
+        if (r.sessions) console.log('phase ' + scope + ': resumed: ' + r.sessions + ' sessions, ' + r.toolCalls + ' tool calls replayed' + (r.lost ? ', ' + r.lost + ' requests lost to the interruption' : ''));
+    }
+    const key = scope + ':' + id;
     const { runtime, model } = await modelRuntime(modelId);
-    const s = await newSession({ runtime, model, thinking, systemPrompt: system, tools: ROLE_TOOLS[role], extensions: [arcRefExtension] });
-    run.ref.sessions.set(s.sessionId, newSessionState(role, st));
-    run.sessions.set(s.sessionId, { agent: label });
+    if (!run.ref.sessions.has(key)) run.ref.sessions.set(key, newSessionState(role, st));
+    run.sessions.set(key, { agent: label });
+    const s = await newSession({ key, state: { role, label, st }, runtime, model, thinking, systemPrompt: system, tools: ROLE_TOOLS[role], extensions: [arcRefExtension] });
     run.parentSpans.set(s.sessionId, parent);
     s.subscribe((e: any) => { if (e.type === 'tool_execution_start' && /^(record|dispatch)/.test(e.toolName)) console.log('  [' + label + '] ' + e.toolName); });
     return { s, model };
@@ -220,11 +238,11 @@ async function map(run: RefRun, root: any) {
                 const { s } = await session(run, 'mapper', label, modelId, 'medium', prompt('mapper', { repo: analysis.repoName, reads: g.reads, searches }), span, { group: g, readLimit: g.reads, searchLimit: searches });
                 const st = run.ref.sessions.get(s.sessionId)!;
                 try {
-                    await s.prompt(['Your group ' + g.id + ': modules ' + g.modules.join(', ') + ' (' + g.files + ' files, ' + g.loc + ' LOC). Reading allowance ' + g.reads + ' files, ' + searches + ' searches.', '', 'Brief from the orchestrator: ' + g.brief, '', sliceText(graph, g.modules), '', 'Start with list_files for your modules.'].join('\n'));
+                    await s.prompt(['Your group ' + g.id + ': modules ' + g.modules.join(', ') + ' (' + g.files + ' files, ' + g.loc + ' LOC). Reading allowance ' + g.reads + ' files, ' + searches + ' searches.', '', 'Brief from the orchestrator: ' + g.brief, '', sliceText(graph, g.modules), '', 'Start with list_files for your modules.'].join('\n'), 'start');
                     for (let k = 0; k < 2 && !run.budgetExceeded; k++) {
                         const open = g.modules.filter((m) => !st.proposals.some((p) => p.module === m));
                         if (!open.length && st.items.length >= 3) break;
-                        await s.prompt((st.items.length < 3 ? 'You have recorded only ' + st.items.length + ' notes; record what you found with record_notes. ' : '') + (open.length ? 'Record a proposal for ' + open.join(', ') + ' with record_proposal. ' : '') + 'Then reply with one line.');
+                        await s.prompt((st.items.length < 3 ? 'You have recorded only ' + st.items.length + ' notes; record what you found with record_notes. ' : '') + (open.length ? 'Record a proposal for ' + open.join(', ') + ' with record_proposal. ' : '') + 'Then reply with one line.', 'more-' + k);
                     }
                 } catch (e) { status = 'error: ' + (e as Error).message; }
                 if (run.budgetExceeded) status = 'stopped: ' + run.budgetExceeded;
@@ -258,8 +276,8 @@ async function map(run: RefRun, root: any) {
         const { s } = await session(run, 'orchestrator', 'orchestrator', args['orchestrator-model'] ?? modelId, 'low', prompt('orchestrator', { repo: analysis.repoName, n }), span);
         run.rootSessionId = s.sessionId;
         const sug = suggested.map((g, k) => '- group ' + (k + 1) + ': ' + g.join(', ') + ' (' + g.reduce((t, m) => t + (locOf.get(m)?.loc ?? 0), 0) + ' LOC)').join('\n');
-        await s.prompt(graphText(graph) + '\n\nSuggested partition into ' + n + ' groups:\n' + sug + '\n\nDispatch the ' + n + ' map subagents.');
-        if (!run.ref.dispatched && !run.budgetExceeded) await s.prompt('Call dispatch_mappers with the ' + n + ' groups and their briefs now.');
+        await s.prompt(graphText(graph) + '\n\nSuggested partition into ' + n + ' groups:\n' + sug + '\n\nDispatch the ' + n + ' map subagents.', 'dispatch');
+        if (!run.ref.dispatched && !run.budgetExceeded) await s.prompt('Call dispatch_mappers with the ' + n + ' groups and their briefs now.', 'dispatch-again');
         s.dispose();
     }
     if (!run.ref.dispatched) {
@@ -327,8 +345,8 @@ async function reduce(run: RefRun, root: any) {
     const modelId = args['reduce-model'] ?? args.model!;
     const reads = 10;
     const { s, model } = await session(run, 'reducer', 'reducer', modelId, 'high', prompt('reducer', { repo: analysis.repoName, current: current.join(', '), reads }), span, { readLimit: reads, searchLimit: 6 });
-    await s.prompt([registryText(), '', graphText(graph, 120), '', '## Filtered notes of the map subagents (' + items.length + ')', '', notesText, '', 'Design the reference architecture and record it with record_reference.'].join('\n'));
-    for (let k = 0; k < 3 && !run.ref.reference && !run.budgetExceeded; k++) await s.prompt('The reference architecture is not recorded yet. Call record_reference with the complete design (fix what the last rejection named), then reply.');
+    await s.prompt([registryText(), '', graphText(graph, 120), '', '## Filtered notes of the map subagents (' + items.length + ')', '', notesText, '', 'Design the reference architecture and record it with record_reference.'].join('\n'), 'design');
+    for (let k = 0; k < 3 && !run.ref.reference && !run.budgetExceeded; k++) await s.prompt('The reference architecture is not recorded yet. Call record_reference with the complete design (fix what the last rejection named), then reply.', 'record-' + k);
     s.dispose();
     if (!run.ref.reference) throw new Error('no reference architecture was recorded');
     const ref = run.ref.reference as Reference;
@@ -373,12 +391,12 @@ async function assign(run: RefRun, root: any) {
     const isOpen = (f: UnitFile) => !run.ref.assigned!.has(f.path) && ![...run.ref.assigned!.keys()].some((k) => k.startsWith(f.path + '#'));
     const runJob = async (job: { mod: string; k: number; fs: UnitFile[] }) => {
         if (finishedJobs.has(jobId(job)) || run.budgetExceeded) return;
-        const { s } = await session(run, 'assigner', 'assigner:' + job.mod, modelId, 'low', prompt('assigner', { repo: analysis.repoName }), span);
+        const { s } = await session(run, 'assigner', 'assigner:' + job.mod, modelId, 'low', prompt('assigner', { repo: analysis.repoName }), span, {}, 'assigner:' + jobId(job));
         const m = ref.mapping.find((x: any) => x.current === job.mod);
         const tlist = (mapped.get(job.mod) ?? []).map((t) => { const x = ref.modules.find((y: any) => y.name === t); return '- ' + t + ' (' + x.kind + '): ' + x.responsibility + ' Owns: ' + x.owns.join('; ') + '. Public interface: ' + (x.public_interface.join('; ') || 'none'); });
         const flist = job.fs.map((f) => '- ' + f.path + (f.symbols.length ? ': ' + f.symbols.slice(0, 12).map((x) => x.name).join(', ') + (f.symbols.length > 12 ? ', ...' : '') : ''));
-        await s.prompt(['Current module: ' + job.mod + (m ? ' (' + m.action + ': ' + m.detail + ')' : ''), '', 'Its target modules:', ...tlist, '', 'Files to assign (' + job.fs.length + '), with their top-level symbols:', ...flist, '', 'Assign every file with record_assignment.'].join('\n'));
-        for (let k = 0; k < 2 && job.fs.some(isOpen) && !run.budgetExceeded; k++) await s.prompt('Still unassigned: ' + job.fs.filter(isOpen).slice(0, 80).map((f) => f.path).join(', ') + '. Assign them with record_assignment, then reply done.');
+        await s.prompt(['Current module: ' + job.mod + (m ? ' (' + m.action + ': ' + m.detail + ')' : ''), '', 'Its target modules:', ...tlist, '', 'Files to assign (' + job.fs.length + '), with their top-level symbols:', ...flist, '', 'Assign every file with record_assignment.'].join('\n'), 'assign');
+        for (let k = 0; k < 2 && job.fs.some(isOpen) && !run.budgetExceeded; k++) await s.prompt('Still unassigned: ' + job.fs.filter(isOpen).slice(0, 80).map((f) => f.path).join(', ') + '. Assign them with record_assignment, then reply done.', 'still-' + k);
         s.dispose();
         if (!run.budgetExceeded) {
             const paths = new Set(job.fs.map((f) => f.path));
@@ -429,8 +447,8 @@ async function compare(run: RefRun, root: any) {
         '', '## arch-agent findings (' + sel.length + ' of ' + arch.findings.length + ': the review findings and the best rule-check findings, by rank)', ...sel.map((f) => archLine(f) + (must.has(f.id) ? ' [must answer]' : '')),
         ...(rejected.length ? ['', 'Candidates the arch-agent reviewers rejected as no problem (for reference):', ...rejected] : []),
         '', 'Curate the ranked list and record it with record_ranking.',
-    ].join('\n'));
-    for (let k = 0; k < 3 && !run.ref.ranking && !run.budgetExceeded; k++) await s.prompt('The ranking is not recorded yet. Call record_ranking with all items and dropped entries (fix what the last rejection named), then reply.');
+    ].join('\n'), 'rank');
+    for (let k = 0; k < 3 && !run.ref.ranking && !run.budgetExceeded; k++) await s.prompt('The ranking is not recorded yet. Call record_ranking with all items and dropped entries (fix what the last rejection named), then reply.', 'record-' + k);
     s.dispose();
     if (!run.ref.ranking) throw new Error('no ranking was recorded');
     const cur = rankItems(run.ref.ranking.items, run.ref.archFindings, ref.gaps);
@@ -467,10 +485,10 @@ async function findings(run: RefRun, root: any) {
         '', 'Rules:', ...ref.rules.map((r: any) => '- ' + r.id + ': ' + r.statement),
         '', '## Gaps (' + ref.gaps.length + ', each must end up in a finding or in dropped_gaps)', ...ref.gaps.map((g: any) => gapLine(g) + ' notes: ' + (g.notes ?? []).join(', ')),
         '', '## Filtered notes of the map subagents (' + items.length + ')', '', notesText, '', 'Record the findings with record_findings.',
-    ].join('\n'));
+    ].join('\n'), 'find');
     const open = () => { const c = new Set([...run.ref.refFindings!.flatMap((f) => f.gap_ids ?? []), ...run.ref.droppedGaps!.map((d) => d.id)]); return ref.gaps.filter((g: any) => !c.has(g.id)).map((g: any) => g.id); };
     for (let k = 0; k < 3 && (!run.ref.refFindings!.length || open().length) && !run.budgetExceeded; k++) {
-        await s.prompt(run.ref.refFindings!.length ? 'Gaps without a finding or a drop reason: ' + open().join(', ') + '. Record their findings (or drop them with the reason) with record_findings, then reply.' : 'No findings are recorded yet. Record them with record_findings (fix what the last rejection named), then reply.');
+        await s.prompt(run.ref.refFindings!.length ? 'Gaps without a finding or a drop reason: ' + open().join(', ') + '. Record their findings (or drop them with the reason) with record_findings, then reply.' : 'No findings are recorded yet. Record them with record_findings (fix what the last rejection named), then reply.', 'more-' + k);
     }
     s.dispose();
     if (!run.ref.refFindings!.length) throw new Error('no findings were recorded');
@@ -526,8 +544,8 @@ async function synthesis(run: RefRun, root: any) {
             '', '## arch-agent findings (' + sel.length + ' of ' + arch.findings.length + ': the review findings and the best rule-check findings, by rank)', ...sel.map((f) => archLine(f) + (must.has(f.id) ? ' [must answer]' : '')),
             ...(rejected.length ? ['', 'Candidates the arch-agent reviewers rejected as no problem (for reference):', ...rejected] : []),
             '', 'Merge both lists into the final ranked list and record it with record_ranking.',
-        ].join('\n'));
-        for (let k = 0; k < 3 && !run.ref.ranking && !run.budgetExceeded; k++) await ses.s.prompt('The ranking is not recorded yet. Call record_ranking with all items and dropped entries (fix what the last rejection named), then reply.');
+        ].join('\n'), 'rank');
+        for (let k = 0; k < 3 && !run.ref.ranking && !run.budgetExceeded; k++) await ses.s.prompt('The ranking is not recorded yet. Call record_ranking with all items and dropped entries (fix what the last rejection named), then reply.', 'record-' + k);
         ses.s.dispose();
         model = ses.model;
     }
@@ -592,4 +610,4 @@ try {
         console.log('output: ' + outDir);
     }
 } catch (e) { if (!process.exitCode) process.exitCode = 1; console.error((e as Error).message); }
-finally { closeTrace(); await tracing.shutdown(); }
+finally { await closeHarnesses(); closeTrace(); await tracing.shutdown(); }

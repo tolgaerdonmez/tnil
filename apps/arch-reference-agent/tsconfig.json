@@ -15,6 +15,7 @@
   "include": [
     "src",
     "tests",
-    "../depgraph/src/clustering/ngraph.d.ts"
+    "../depgraph/src/clustering/ngraph.d.ts",
+    "../arch-agent/src/types/fast-jev-shim.d.ts"
   ]
 }

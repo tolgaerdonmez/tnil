@@ -158,7 +158,7 @@ export function createRecorder() {
         },
 
         /** A model request ended: its tokens and cost go into the run. Returns the budget stop reason once it is exceeded. */
-        llmEnd(id: string, m: AssistantMessage, extra: { costBasis?: string } = {}): string | undefined {
+        llmEnd(id: string, m: AssistantMessage, extra: { costBasis?: string; request?: boolean } = {}): string | undefined {
             const run = getRun();
             const s = S(id);
             const u = m.usage ?? {};
@@ -168,7 +168,7 @@ export function createRecorder() {
                 sessionId: id, agent: label(run, id), model: `${m.provider ?? ''}/${m.model ?? ''}`,
                 input: u.input ?? 0, output: u.output ?? 0, cacheRead: u.cacheRead ?? 0, cacheWrite: u.cacheWrite ?? 0, reasoning: u.reasoning ?? 0,
                 totalTokens: u.totalTokens ?? 0, cost, ms, at: new Date().toISOString(), ...(extra.costBasis ? { costBasis: extra.costBasis } : {}),
-            });
+            }, !!extra.request);
             emit({
                 kind: s.llm ? 'end' : 'point', phase: phaseOf(run), action: 'llm.call', span_id: spanId(s.llm), parent_id: spanId(s.agent) ?? null, agent: label(run, id),
                 target: `${m.provider ?? ''}/${m.model ?? ''}`, target_kind: 'model', status: m.stopReason === 'error' ? 'error' : 'ok', duration_ms: ms,
