@@ -37,6 +37,40 @@ export const STORE = 'sessions.sqlite';
 /** The stream of a model request is given up after this long without data, then retried (pi-durable's retry policy). */
 const STREAM_TIMEOUT_MS = Number(process.env.TNIL_STREAM_TIMEOUT_MS) || 300_000;
 
+/** fetch whose response body fails once no data arrives for STREAM_TIMEOUT_MS (the SDKs' timeout ends at the headers). */
+const idleFetch: typeof fetch = async (input, init) => {
+    const res = await fetch(input, init);
+    if (!res.body) return res;
+    const reader = res.body.getReader();
+    const body = new ReadableStream<Uint8Array>({
+        async pull(out) {
+            let timer: NodeJS.Timeout | undefined;
+            const idle = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`model stream timed out: no data for ${STREAM_TIMEOUT_MS} ms`)), STREAM_TIMEOUT_MS); });
+            try {
+                const { done, value } = await Promise.race([reader.read(), idle]);
+                if (done) out.close(); else out.enqueue(value);
+            } catch (e) {
+                void reader.cancel(e).catch(() => {});
+                throw e;
+            } finally {
+                clearTimeout(timer);
+            }
+        },
+        cancel: (reason) => reader.cancel(reason),
+    });
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+};
+
+/** The catalog with every model request, of a turn or of a compaction summary, going through idleFetch. */
+const withIdleTimeout = (models: MutableModels): MutableModels => new Proxy(models, {
+    get(target: any, name) {
+        const v = target[name];
+        if (typeof v !== 'function') return v;
+        if (name !== 'streamSimple' && name !== 'completeSimple') return v.bind(target);
+        return (model: unknown, context: unknown, options: object) => v.call(target, model, context, { ...options, fetch: idleFetch });
+    },
+});
+
 export async function openPiDurable(o: { dir: string; resume: boolean; models: MutableModels }): Promise<Harness> {
     const file = path.join(o.dir, STORE);
     // A fresh run starts with an empty store; a resume reopens the interrupted one.
@@ -118,7 +152,7 @@ export async function openPiDurable(o: { dir: string; resume: boolean; models: M
     const thinkingOf = new Map<string, string>();
 
     harness = await PiHarness.open(await openNodeSqliteStorage(file), {
-        models: o.models,
+        models: withIdleTimeout(o.models),
         registry,
         identity: { attribution: { name: 'tnil', url: 'https://github.com/tolgaerdonmez/tnil' } },
         settings: {

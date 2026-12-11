@@ -468,7 +468,10 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 test('D12a stalled stream is given up after the timeout and sent again; the run finishes', async () => {
                     const base = baselines.get(h)!;
                     const c = newCase(h);
+                    const started = Date.now();
                     const r = await c.run([], { FAKE_STALL_AT: '2', TNIL_STREAM_TIMEOUT_MS: '1500' });
+                    // Well under Node's own 300 s body timeout: it is the configured one that ended the stream.
+                    assert.ok(Date.now() - started < 60_000, `took ${Date.now() - started} ms`);
                     assert.equal(r.code, 0, r.stderr);
                     assert.deepEqual(outputs(c), base.outputs);
                     assert.equal(c.requests().length, base.requests + 1);
