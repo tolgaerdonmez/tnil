@@ -62,6 +62,8 @@ class Inbox implements AsyncIterable<any> {
 }
 
 let authLogged = false;
+/** Session tags still being written (src/harness/claude.ts dispose); close() waits for them. */
+const tagging = new Set<Promise<unknown>>();
 
 /** Where the sessions run: <analysed repo>/.tnil/ (created empty when missing; git does not list an empty directory). */
 function claudeCwd(): string {
@@ -98,7 +100,6 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
         }
         const runId = process.env.TNIL_RUN_ID || run.runId;
         const title = `tnil · ${scope} · ${key.startsWith(`${scope}:`) ? key.slice(scope.length + 1) : key} · ${runId}`;
-        let tagged = false;
         const { tools, hooks } = toolsOf(spec.extensions);
         const names = spec.tools.filter((n) => tools.has(n));
         const subscribers = new Set<(e: any) => void>();
@@ -220,7 +221,6 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
         /** Opens the session's query: a new persisted session under sessionId, or the existing one resumed. */
         const open = async () => {
             const resume = await exists();
-            tagged = resume;
             inbox = new Inbox();
             abort = new AbortController();
             ended = null;
@@ -316,10 +316,6 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
                             throw new Error(`Claude session failed: ${String(r.result ?? r.errors?.join('; ') ?? r.subtype)}`);
                         }
                         j?.append({ t: 'prompt', scope, key, id: rid, status: 'done', at: new Date().toISOString() });
-                        if (!tagged) {
-                            tagged = true;
-                            try { await (sdk as any).tagSession?.(sessionId, 'tnil', { dir: cwd }); } catch (e) { console.log(`claude: could not tag session ${sessionId}: ${(e as Error).message}`); }
-                        }
                         return;
                     }
                     // Interrupted by the usage gate, the plan limit or the budget: wait for the answer, then pick up where it stopped.
@@ -332,7 +328,13 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
                 gate.sessions.delete(handle);
                 inbox?.close();
                 try { q?.close?.(); } catch { /* already closed */ }
-                void loop;
+                // The tag goes last: Claude Code reads a session's tag from the end of its transcript, so it is written
+                // once the session's query has ended (again after a resume added to it).
+                if (q && loop) {
+                    const tag = loop.then(() => (sdk as any).tagSession?.(sessionId, 'tnil', { dir: cwd }))
+                        .catch((e: Error) => console.log(`claude: could not tag session ${sessionId}: ${e.message}`));
+                    tagging.add(tag);
+                }
             },
         };
     };
@@ -342,6 +344,6 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
         capabilities: { ownCompaction: true, retriesInFlightRequest: false, resumesTurnsSilently: false },
         session,
         interruptAll: () => usageGate().interruptAll(),
-        async close() { /* each session's query closes with its session */ },
+        async close() { await Promise.allSettled([...tagging]); tagging.clear(); },
     };
 }
