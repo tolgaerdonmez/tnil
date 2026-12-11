@@ -1,0 +1,213 @@
+{
+  "verdicts": [],
+  "findings": [
+    {
+      "id": "R-842786a7",
+      "kind": "leaky_boundary",
+      "title": "Registration helper exposes wire values as unchecked strings",
+      "origin": "agent-discovered",
+      "unit": "cylinder-plugin-sdk"
+    }
+  ],
+  "tools": [
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/lib.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/host.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/interpreter.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/script.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/bridge.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/conn.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/tree.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/intern.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/error.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/Cargo.toml"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/bridge.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/script.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/conn.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/lib.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/manifest.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/protocol.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/rpc.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/serve.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/codegen.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/schema.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/Cargo.toml"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/rpc.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/serve.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/codegen.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "record_finding",
+      "args": {
+        "kind": "leaky_boundary",
+        "title": "Registration helper exposes wire values as unchecked strings",
+        "explanation": "The public Rust SDK helper accepts `what` and `mode` as arbitrary strings and builds the request JSON itself, although the protocol module already defines `RegisterKind`, `Mode`, and `RegisterParams`. Callers can therefore construct invalid combinations or misspell protocol values at compile time, leaving validation to the host and weakening the SDK's typed boundary.",
+        "suggested_fix": "Change `Context::register` to accept `RegisterKind` and `Option<Mode>`, serialize a `RegisterParams`, and retain any raw-string escape hatch only if there is a documented use case.",
+        "confidence": 0.84,
+        "locations": [
+          {
+            "path": "crates/cylinder-plugin-sdk/src/serve.rs",
+            "start_line": 146,
+            "end_line": 157
+          },
+          {
+            "path": "crates/cylinder-plugin-sdk/src/protocol.rs",
+            "start_line": 349,
+            "end_line": 375
+          }
+        ],
+        "modules": [
+          "cylinder-plugin-sdk"
+        ],
+        "evidence": [
+          "E27",
+          "E19"
+        ],
+        "static_gap": "A deterministic check would need to compare the public helper's parameter types and request construction with the typed protocol request structs and enums; ordinary dependency, complexity, and lint metrics would not detect this abstraction leak."
+      }
+    }
+  ]
+}

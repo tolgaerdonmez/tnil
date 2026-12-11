@@ -8,6 +8,12 @@
       "model": "claude-code/claude-haiku-5-5",
       "budgetUsd": 0.6,
       "maxParallelSubagents": 1
+    },
+    "openrouter": {
+      "date": "2026-12-11",
+      "model": "openrouter-env/openai/gpt-6-luna",
+      "budgetUsd": 1,
+      "maxParallelSubagents": 1
     }
   }
 }
