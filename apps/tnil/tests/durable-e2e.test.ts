@@ -357,6 +357,8 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 await resumeToEnd(c, ['--budget-usd', '5']);
                 assert.deepEqual(outputs(c), base.outputs);
                 assert.equal(c.requests().length, base.requests, JSON.stringify(c.requests()));
+                // The resumed session's earlier usage is not counted again.
+                assert.equal(c.agent('cost.json').total.calls, base.requests);
             });
 
             test('D2/D15 a review the resume continues is ranked again by the reference swarm; its other phases are kept', async () => {

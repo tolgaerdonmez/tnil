@@ -3,6 +3,8 @@
  * the scripted reviewer (scenario.mjs) and persists each session's transcript under FAKE_CLAUDE_STORE (one JSON file per
  * session id, as Claude Code keeps its transcripts), message by message, so `resume` continues a session another
  * process started. Each file also keeps the session's title, tag and cwd (getSessionInfo, listSessions, tagSession). Tool calls reach tnil's MCP handlers with their tool_use id in _meta, as Claude Code passes it.
+ * As Claude Code does, a closed query saves its usage totals and a resumed one continues from them (a killed process
+ * saves none).
  *
  * FAKE_PLAN_LIMIT_AT=n: the n-th request of this process is refused by the plan limit (a rejected rate-limit event).
  */
@@ -41,13 +43,13 @@ export function query({ prompt, options }) {
         if (!STORE) return;
         mkdirSync(STORE, { recursive: true });
         const tag = load(id)?.tag ?? meta.tag;
-        writeFileSync(file(id), JSON.stringify({ ...meta, tag, history }));
+        writeFileSync(file(id), JSON.stringify({ ...meta, tag, history, totals: load(id)?.totals }));
     };
     // A resumed session whose last turn was cut off in a tool call: the call gets an error result, as Claude Code closes it.
     const lastCalls = history.at(-1)?.role === 'assistant' ? history.at(-1).calls ?? [] : [];
     for (const c of lastCalls) history.push({ role: 'tool', id: c.id, text: 'interrupted', isError: true });
     const out = [];
-    const totals = {};
+    const totals = prior?.totals ?? {};
     let wake = null;
     let done = false;
     let interrupted = false;
@@ -97,7 +99,8 @@ export function query({ prompt, options }) {
     })();
     return {
         interrupt: async () => { interrupted = true; },
-        close: () => { done = true; wake?.(); },
+        close: () => { const s = load(id); if (s) writeFileSync(file(id), JSON.stringify({ ...s, totals })); done = true; wake?.(); },
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({ session: { model_usage: structuredClone(totals) } }),
         accountInfo: async () => ({ subscriptionType: 'test' }),
         async *[Symbol.asyncIterator]() {
             for (;;) {

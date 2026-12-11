@@ -271,6 +271,12 @@ export async function openClaudeHarness(_o: { dir: string; resume: boolean }): P
                     end(e instanceof Error ? e : new Error(String(e)));
                 }
             })();
+            // A resumed session's totals continue from what its transcript saved (nothing, if the process was killed):
+            // that usage was counted when it was spent.
+            if (resume) {
+                const { session } = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skip_behaviors: true });
+                Object.assign(counted, sumUsage(session.model_usage));
+            }
         };
 
         const turn = (text: string): Promise<any> => new Promise((resolve, reject) => {
