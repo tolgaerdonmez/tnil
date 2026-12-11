@@ -5,9 +5,9 @@
  * commits every conversation entry, model turn and tool call before it shows it, so a process that dies continues where
  * it stopped once the store is reopened. tnil's pieces map onto it like this:
  * - a session is a conversation, found again on a resume through the session record of its key in tnil's journal;
- * - a prompt is a submission with a stable request id (`<key>#<prompt id>`): an answered prompt is never sent again, an
- *   interrupted one continues from its last committed turn, and a request the process died during is sent again once
- *   (pi-durable keeps its partial answer as an aborted entry);
+ * - a prompt is a submission with a stable request id (`<key>#<prompt id>`): an answered prompt is journaled as done and
+ *   never sent again, an interrupted one continues from its last committed turn, and a request the process died during is
+ *   sent again once (pi-durable keeps its partial answer as an aborted entry);
  * - tools are pi-durable tools (`replay: "safe"`) that run through tnil's durable tool layer (src/harness/common.ts),
  *   which runs each call at most once per call id and journals its effect;
  * - model requests are counted from the generation hooks (beforeRequest, afterResponse): spend and budget go through
@@ -178,15 +178,23 @@ export async function openPiDurable(o: { dir: string; resume: boolean; models: M
             subscribe(fn) { subscribers.get(key)!.add(fn); return () => subscribers.get(key)!.delete(fn); },
             async prompt(text: string, id?: string) {
                 const rid = `${key}#${id ?? ++n}`;
-                if (getRun().budgetExceeded) return;
+                const earlier = run.journal?.records(scope(), 'prompt').filter((r) => r.id === rid) ?? [];
+                if (earlier.some((r) => r.status === 'done') || getRun().budgetExceeded) return;
+                // The prompt's latest submission: its own, or the last continuation of it.
+                let request: string = earlier.at(-1)?.request ?? rid;
+                const journal = (status: 'sent' | 'done') => run.journal?.append({ t: 'prompt', scope: scope(), key, id: rid, status, request, at: new Date().toISOString() });
+                const submit = async () => (await theConv.submit({ type: 'input', content: request === rid ? text : CONTINUE, requestId: request }, C)).wait(C);
                 rec.agentStart(key, text);
                 let settled: any;
                 try {
-                    settled = await (await theConv.submit({ type: 'input', content: text, requestId: rid }, C)).wait(C);
+                    settled = await submit();
                     // Stopped by the budget (or a crash loop) in an earlier attempt: a resume with room left continues it.
                     if (settled.status === 'unanswered' && attempt > 0 && !getRun().budgetExceeded) {
-                        settled = await (await theConv.submit({ type: 'input', content: CONTINUE, requestId: `${rid}:resume-${attempt}` }, C)).wait(C);
+                        request = `${rid}:resume-${attempt}`;
+                        journal('sent');
+                        settled = await submit();
                     }
+                    if (settled.status === 'done') journal('done');
                 } finally {
                     let answer = '';
                     if (settled?.status === 'done' && settled.answer) {

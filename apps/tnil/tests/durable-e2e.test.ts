@@ -178,7 +178,7 @@ function assertJournal(c: Case) {
     assert.equal(new Set(ids).size, ids.length, 'every tool call is journaled once (D6)');
 }
 
-const baselines = new Map<HarnessName, { outputs: ReturnType<typeof outputs>; requests: number; calls: number; cost: number }>();
+const baselines = new Map<HarnessName, { outputs: ReturnType<typeof outputs>; requests: number; alpha: number; calls: number; cost: number }>();
 
 /** A directory with an npx that answers every Jev question with "relevant". */
 function fakeJev(): string {
@@ -226,7 +226,7 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 const cost = c.agent('cost.json');
                 assert.equal(cost.total.calls, c.requests().length, 'every request is counted once');
                 assert.equal(cost.lostRequests, 0);
-                baselines.set(h, { outputs: out, requests: c.requests().length, calls: cost.total.calls, cost: cost.total.cost });
+                baselines.set(h, { outputs: out, requests: c.requests().length, alpha: c.requests().filter((x) => x.unit === 'alpha').length, calls: cost.total.calls, cost: cost.total.cost });
                 // D18: the harness's store is in the stage's output directory; Claude's sessions stay where Claude Code keeps them.
                 const agentDir = path.join(c.work, 'pipeline', 'agent');
                 if (h === 'pi') assert.ok(existsSync(path.join(agentDir, 'sessions.sqlite')));
@@ -437,7 +437,23 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
             }
 
             if (h === 'pi') {
-                test('D12 a stalled stream is given up after the timeout and sent again; the run finishes', async () => {
+                test('D8/D4 a prompt a resume continued is not continued again by the next resume', async () => {
+                    const base = baselines.get(h)!;
+                    // The budget stops alpha's first prompt after one request.
+                    const stopped = async () => { const c = newCase(h, '0.05'); assert.equal((await c.run()).code, 0); return c; };
+                    const once = await stopped();
+                    await resumeToEnd(once, ['--budget-usd', '5']);
+                    // The next resume is killed in that prompt's continuation, or in the follow-up after it.
+                    for (const kill of ['llm_start:2', `llm_start:${base.alpha}`]) {
+                        const c = await stopped();
+                        assertCrashed(c, await c.run(['--resume', '--budget-usd', '5'], { TNIL_CRASH_AT: kill }));
+                        await resumeToEnd(c, ['--budget-usd', '5']);
+                        assert.deepEqual(outputs(c), base.outputs, kill);
+                        assert.equal(c.requests().length, once.requests().length, `${kill}: ${JSON.stringify(c.requests())}`);
+                    }
+                });
+
+                test('D12a stalled stream is given up after the timeout and sent again; the run finishes', async () => {
                     const base = baselines.get(h)!;
                     const c = newCase(h);
                     const r = await c.run([], { FAKE_STALL_AT: '2', TNIL_STREAM_TIMEOUT_MS: '1500' });
