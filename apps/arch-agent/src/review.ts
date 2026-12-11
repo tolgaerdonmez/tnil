@@ -11,10 +11,13 @@ import path from 'node:path';
 import { context, trace } from '@opentelemetry/api';
 import type { Analysis, FileRec } from './analysis.ts';
 import { fileWeight } from './coverage.ts';
-import type { RunState, Unit } from './run-state.ts';
+import { nextEvidenceId, type RunState, type Unit } from './run-state.ts';
 import { DOSSIER_TOOLS, REVIEW_TOOLS } from './extension.ts';
-import { dossierText, explorePrompt, openCandidates, statusLine } from './dossier.ts';
+import { dossierText, explorePrompt, openCandidates, statusLine, type Dossier } from './dossier.ts';
 import { APP, newSession, type CompactionOptions } from './session.ts';
+import { replayJournal, scopeOf } from './harness/common.ts';
+import { crashPoint } from './crash.ts';
+import archAgentExtension from './extension.ts';
 import { emit, spanId } from './pipeline-trace.ts';
 
 /** Units of at most `maxLines` code lines: whole modules, large modules split by layer (and a large layer by path). */
@@ -78,18 +81,26 @@ function unitPrompt(run: RunState, u: Unit): string {
     ].join('\n');
 }
 
-export async function runReview(run: RunState, units: Unit[], opts: { runtime: any; model: any; thinking: string; concurrency: number; systemPrompt: string; compaction?: CompactionOptions }) {
+export async function runReview(run: RunState, units: Unit[], opts: { runtime: any; model: any; thinking: string; concurrency: number; systemPrompt: string; compaction?: CompactionOptions; done?: Map<string, RestoredUnit> }) {
     const tracer = trace.getTracer('arch-agent');
     const phase = tracer.startSpan('phase:review', { attributes: { 'openinference.span.kind': 'CHAIN', 'session.id': run.runId, 'input.value': `${units.length} units, coverage target ${run.coverageTarget}` } }, trace.setSpan(context.active(), run.rootSpan));
     const phaseT0 = performance.now();
     emit({ kind: 'start', phase: 'review', action: 'review.run', span_id: spanId(phase), parent_id: spanId(run.rootSpan) ?? null, args: { units: units.length, concurrency: opts.concurrency, interface: run.interface } });
-    const queue = [...units];
-    const results: { unit: string; status: string; followUps: number }[] = [];
+    const results: { unit: string; status: string; followUps: number; restored?: boolean }[] = [];
+    // Units a resumed run finished before it was interrupted: their findings and verdicts are restored, not reviewed again.
+    for (const u of units) {
+        const d = opts.done?.get(u.id);
+        if (d) { results.push({ unit: u.id, status: 'done', followUps: d.followUps, restored: true }); console.log(`  unit ${u.id}: done before the interruption, restored`); }
+    }
+    const queue = units.filter((u) => !opts.done?.has(u.id));
     const worker = async () => {
         for (let u = queue.shift(); u; u = queue.shift()) {
             if (run.budgetExceeded) { results.push({ unit: u.id, status: `skipped: ${run.budgetExceeded}`, followUps: 0 }); continue; }
             const dossier = run.interface === 'dossier' ? run.dossiers?.get(u.id) : undefined;
-            const session = await newSession({ runtime: opts.runtime, model: opts.model, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: dossier ? DOSSIER_TOOLS : REVIEW_TOOLS, compaction: opts.compaction });
+            const key = `${scopeOf(run)}:${u.id}`;
+            run.units.set(key, u);
+            run.sessions.set(key, { agent: `reviewer:${u.id}` });
+            const session = await newSession({ key, state: { unit: u.id }, runtime: opts.runtime, model: opts.model, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: dossier ? DOSSIER_TOOLS : REVIEW_TOOLS, compaction: opts.compaction });
             const id = session.sessionId;
             run.units.set(id, u);
             run.sessions.set(id, { agent: `reviewer:${u.id}` });
@@ -99,26 +110,20 @@ export async function runReview(run: RunState, units: Unit[], opts: { runtime: a
             let status = 'done', followUps = 0;
             try {
                 if (dossier) {
-                    // The dossier is evidence like a tool result: its lines can be cited.
-                    const asEvidence = (o: { text(): string; paths: Set<string>; locs: Set<string> }, what: string) => {
-                        const eid = `E${run.evidence.size + 1}`, text = o.text();
-                        run.evidence.set(eid, { id: eid, tool: 'dossier', args: { unit: u!.id, part: what }, sessionId: id, paths: o.paths, lines: o.locs, chars: text.length });
-                        return `evidence_id: ${eid}\n${text}`;
-                    };
-                    await session.prompt(asEvidence(dossierText(run, u, dossier), 'candidates'));
+                    await session.prompt(dossierEvidence(run, id, u, dossier, 'candidates'), 'dossier');
                     while (followUps < 2 && !run.budgetExceeded && openCandidates(dossier).length) {
                         followUps++;
-                        await session.prompt(`${statusLine(dossier)} Give each of them a verdict with record_verdict (confirmed with the lines, or rejected with the reason), then reply.`);
+                        await session.prompt(`${statusLine(dossier)} Give each of them a verdict with record_verdict (confirmed with the lines, or rejected with the reason), then reply.`, `verdicts-${followUps}`);
                     }
                     // The stop rule's second half: one exploration round over files no signal named.
                     dossier.phase = 'explore';
-                    if (!run.budgetExceeded && dossier.freeReads > dossier.other.size) await session.prompt(asEvidence(explorePrompt(run, dossier), 'exploration'));
-                } else await session.prompt(unitPrompt(run, u));
+                    if (!run.budgetExceeded && dossier.freeReads > dossier.other.size) await session.prompt(dossierEvidence(run, id, u, dossier, 'exploration'), 'explore');
+                } else await session.prompt(unitPrompt(run, u), 'unit');
                 while (!dossier && followUps < 2 && !run.budgetExceeded && run.coverage!.of(u.files).weighted < run.coverageTarget) {
                     followUps++;
                     const next = run.coverage!.nextToRead(u.files, 10).map((x) => `- ${x.f.path} (${(x.w * 100).toFixed(1)}% of the weight)`).join('\n');
                     const c = run.coverage!.of(u.files);
-                    await session.prompt(`Your weighted coverage is ${(c.weighted * 100).toFixed(1)}%, below the target of ${(run.coverageTarget * 100).toFixed(0)}%. Read these files next, record any problems you confirm, then reply:\n${next}`);
+                    await session.prompt(`Your weighted coverage is ${(c.weighted * 100).toFixed(1)}%, below the target of ${(run.coverageTarget * 100).toFixed(0)}%. Read these files next, record any problems you confirm, then reply:\n${next}`, `coverage-${followUps}`);
                 }
             } catch (e) { status = `error: ${(e as Error).message}`; console.error(`reviewer ${u.id}:`, e); }
             if (run.budgetExceeded) status = `stopped: ${run.budgetExceeded}`;
@@ -126,6 +131,10 @@ export async function runReview(run: RunState, units: Unit[], opts: { runtime: a
             const verdicts = dossier ? `, candidates ${dossier.candidates.filter((x) => x.verdict === 'confirmed').length} confirmed / ${dossier.candidates.filter((x) => x.verdict === 'rejected').length} rejected / ${openCandidates(dossier).length} open, ${dossier.other.size} other files read` : '';
             console.log(`  unit ${u.id}: ${status}${verdicts}, weighted ${(c.weighted * 100).toFixed(0)}%, lines ${(c.lineShare * 100).toFixed(0)}%, ${run.findings.filter((f) => f.unit === u!.id).length} findings`);
             results.push({ unit: u.id, status, followUps });
+            if (status === 'done') {
+                run.journal?.append({ t: 'unit', scope: scopeOf(run), id: u.id, status: 'done', session: id, followUps });
+                crashPoint('unit_done');
+            }
             emit({ kind: 'point', phase: 'review', action: 'unit.done', parent_id: spanId(phase), target: u.id, target_kind: 'unit', status: status === 'done' ? 'ok' : 'error', result: { status, followUps, findings: run.findings.filter((f) => f.unit === u!.id).length, confirmed: dossier?.candidates.filter((x) => x.verdict === 'confirmed').length, rejected: dossier?.candidates.filter((x) => x.verdict === 'rejected').length, open: dossier ? openCandidates(dossier).length : undefined } });
             session.dispose();
         }
@@ -135,6 +144,62 @@ export async function runReview(run: RunState, units: Unit[], opts: { runtime: a
     phase.end();
     emit({ kind: 'end', phase: 'review', action: 'review.run', span_id: spanId(phase), parent_id: spanId(run.rootSpan) ?? null, duration_ms: Math.round(performance.now() - phaseT0), result: { done: results.filter((r) => r.status === 'done').length, units: units.length } });
     return results;
+}
+
+/** A unit restored from the journal. */
+export interface RestoredUnit { followUps: number }
+
+/**
+ * The dossier (or its exploration round) is evidence like a tool result: its lines can be cited. It is registered like a
+ * tool call (journaled under a stable call id), so a resume replays it in its place and a unit that continues does not
+ * register it twice.
+ */
+function dossierEvidence(run: RunState, key: string, u: Unit, dossier: Dossier, what: 'candidates' | 'exploration'): string {
+    const o = what === 'candidates' ? dossierText(run, u, dossier) : explorePrompt(run, dossier);
+    const text = o.text();
+    const callId = `${key}:dossier:${what}`;
+    const prior = run.journal?.tool(scopeOf(run), callId);
+    if (prior) return `evidence_id: ${prior.result.details.evidenceId}\n${text}`;
+    const eid = nextEvidenceId(run);
+    run.evidence.set(eid, { id: eid, tool: 'dossier', args: { unit: u.id, part: what }, sessionId: key, paths: o.paths, lines: o.locs, chars: text.length });
+    run.journal?.append({ t: 'tool', scope: scopeOf(run), session: key, callId, name: '@dossier', args: { unit: u.id, part: what }, result: { content: [], details: { evidenceId: eid } }, isError: false });
+    return `evidence_id: ${eid}\n${text}`;
+}
+
+/** The pseudo tool of a journaled dossier registration, for the replay. */
+function dossierTool(run: RunState, units: Unit[]) {
+    return (pi: any) => pi.registerTool({
+        name: '@dossier', description: 'dossier evidence (journal replay only)', parameters: {},
+        execute: async (_id: string, p: any, _s: unknown, _u: unknown, ctx: any) => {
+            const u = units.find((x) => x.id === p.unit);
+            const d = u && run.dossiers?.get(u.id);
+            if (!u || !d) return {};
+            if (p.part === 'exploration') d.phase = 'explore';
+            const o = p.part === 'candidates' ? dossierText(run, u, d) : explorePrompt(run, d);
+            const eid = nextEvidenceId(run);
+            run.evidence.set(eid, { id: eid, tool: 'dossier', args: { unit: u.id, part: p.part }, sessionId: ctx.sessionManager.getSessionId(), paths: o.paths, lines: o.locs, chars: o.text().length });
+            return {};
+        },
+    });
+}
+
+/**
+ * Restores a review from the run journal (--resume) by replaying it (src/harness/common.ts): every LLM call (so the
+ * spend counts against the budget again), every tool call and dossier registration in order (evidence, reads, verdicts,
+ * findings, refused writes), and the reviewer sessions. Call it after the dossiers are built and run.coverage exists.
+ * Returns the finished units, which are not reviewed again; a unit that was interrupted continues its session.
+ */
+export async function restoreReview(run: RunState, units: Unit[]) {
+    const byId = new Map(units.map((u) => [u.id, u]));
+    const restored = await replayJournal(run, [archAgentExtension, dossierTool(run, units)], (r) => {
+        const u = byId.get(String(r.state?.unit));
+        if (!u) return;
+        run.units.set(r.key, u);
+        run.sessions.set(r.key, { agent: `reviewer:${u.id}` });
+    });
+    const done = new Map<string, RestoredUnit>();
+    for (const [id, r] of restored.units) if (byId.has(id) && r.status === 'done') done.set(id, { followUps: r.followUps ?? 0 });
+    return { done, restored };
 }
 
 export const prompt = (name: string) => readFileSync(path.join(APP, 'prompts', name), 'utf8');

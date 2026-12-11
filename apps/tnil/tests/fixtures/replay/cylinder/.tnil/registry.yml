@@ -1,0 +1,28 @@
+version: 1
+repo: cylinder
+reviewed: true
+styles:
+  - id: plugin-crates
+    part: server
+    name: Modular monolith
+    description: A plugin SDK crate and the host crate that loads plugins; the SDK must stay independent of the host.
+rules:
+  - id: no-crate-cycles
+    style: plugin-crates
+    origin: rubric
+    source: "rubric: modular monolith"
+    statement: Crates do not depend on each other in a cycle.
+    kind: cycle
+    files:
+      parts: [server]
+    level: module
+  - id: sdk-independent-of-host
+    style: plugin-crates
+    origin: inferred
+    source: "the SDK is what plugin authors build against"
+    statement: The plugin SDK does not depend on the plugin host.
+    kind: dependency
+    from:
+      modules: [cylinder-plugin-sdk]
+    to:
+      modules: [cylinder-plugin-host]

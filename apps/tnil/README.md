@@ -47,6 +47,7 @@ tnil check src/server              # the whole checkout, findings inside src/ser
 tnil check --config ~/cfg/shop     # use that .tnil directory instead of <checkout>/.tnil
 tnil check --no-llm                # static analysis only: no LLM, no key, no network
 tnil check --ai-provider claude-code --reference   # the LLM stages on this machine's Claude Code login
+tnil check --resume                # continue the run that was interrupted or crashed (same options)
 tnil agent-skill --install         # writes .agents/skills/tnil/SKILL.md
 tnil help check                    # every option
 ```
@@ -84,6 +85,7 @@ Options of `check`:
 | `--config <dir>` | `<checkout>/.tnil` when it exists | [`.tnil` configuration directory](../depgraph/README.md) for every tool; its files win over the ones chosen by `--name` (see below) |
 | `--no-config` | off | Use no `.tnil` directory, only the files chosen by `--name` |
 | `--out <dir>` | `${XDG_CACHE_HOME:-~/.cache}/tnil/<name>-<hash>` | Working directory for the analysis files; tnil never writes into the analysed checkout |
+| `--resume` | off | Continue the interrupted or crashed run in the working directory, with the same options; see [Durable runs](#durable-runs) |
 | `-v, --verbose` | off | Forward the output of the tools to stderr |
 | `-q, --quiet` | off | No progress lines on stderr |
 | `--no-color` | colour on a terminal | Plain text; `NO_COLOR` and a non-terminal stdout do the same |
@@ -135,6 +137,19 @@ When the next calls would bill paid extra usage (usage credits), tnil pauses eve
 
 **A repository's `.tnil` and your credentials.** A repository's file alone must not put a run on your Claude plan or send its code out on another credential of yours: when only the repository's `llm:` selects claude-code, or names a model that is not `openrouter-env/...`, tnil asks once per repository and provider on the terminal and remembers a yes (in `${XDG_CONFIG_HOME:-~/.config}/tnil/trusted-repositories.json`). With no terminal, or after a no, the run leaves out those choices and the budget written for them, and uses the rest of the repository's `llm:`, else yours, else GPT-6 Luna. No question is asked when your own config or a flag selects that provider too, be it as the provider, the model or one role's model (`llm.models.<role>`, `--role-model`).
 
+### Durable runs
+
+A run can be stopped anywhere, by Ctrl-C, a crash, a killed process, the budget or a Claude plan limit, and continued with `tnil check --resume` and the same options. A resume does not redo finished work and does not spend the budget twice. Everything it needs is in the working directory (`--out`):
+
+- `pipeline/progress.json`: the run id, commit, options, the hashes of the configuration files and the status of each stage (`started`, `done`, `partial` when the budget or a plan limit stopped it), rewritten after every stage;
+- each LLM stage's `journal.jsonl` (`pipeline/agent/`, `pipeline/reference/`): every model request as it starts and ends (tokens and cost), every tool call with its effect, every session and every finished unit;
+- each stage's agent sessions, on a durable harness: pi-durable's `sessions.sqlite` next to the journal, or Claude Code's own persisted sessions (titled `tnil · <stage> · <unit> · <run>`, tagged `tnil`, under `<repo>/.tnil/`; tnil never deletes them).
+
+A resume keeps the finished stages and units, continues an interrupted agent session where it stopped (pi-durable without asking the model again, Claude with one continuation message), and rebuilds the stage's state by replaying the journaled tool calls, so the report is the one an uninterrupted run would have written. The spend before the interruption counts against each stage's budget. A higher `--budget-usd` is allowed on a resume and continues a stage the budget stopped. A run that stopped partial prints the same `--resume` hint as one that was interrupted. A request in flight when the process died is sent again at most once and counted as lost (`lostRequests` in the stage's `cost.json`). The layers, the harness interface and the journal are described in arch-agent's [Durable runs](../arch-agent/README.md#durable-runs).
+A resume is refused (exit code 2) when the working directory has no unfinished run, its pipeline still runs, the checkout moved to another commit, a configuration file changed, or the options differ in what the analysis runs (the models and provider, `--lint`, `--scope`, `--history-months`, `--config`, ...). The budget and the output options (`--top`, `--min-score`, `--json`, the preview, `--verbose`) may differ. Without `--resume`, a run replaces the working directory's results and sessions.
+
+**pi.** The pi path runs on [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) (pinned to 1.9.1, an experimental API, upgraded by hand after checking), with pi-ai from arch-agent's own dependencies, never a pi binary or pi settings from the machine. pi-durable cannot load pi coding-agent extensions ([earendil-works/pi#10386](https://github.com/earendil-works/pi/issues/10386)), so tnil's tools, cost recorder and Jev compaction are adapted onto its tools and hooks.
+
 **Score.** A finding's score is depgraph's `activity x badness`, two percentiles within the repository, unchanged; the rank is its position in depgraph's Fix-first list, the same number the viewer's `#lens=arch&fix=<rank>` link opens.
 0.5 needs both percentiles at about 0.71, roughly the top 30% of the repository on both axes.
 The formulas per kind are in the [depgraph README](../depgraph/README.md).
@@ -146,7 +161,7 @@ The JSON report has no timestamps, timings or temporary paths, so two runs on th
 | --- | --- |
 | 0 | The analysis ran, also when no finding reaches the threshold and after Ctrl-C ended the preview |
 | 1 | The analysis or the preview failed: a tool crashed or is not installed, an explicit port is taken, LLM stages asked for explicitly could not run |
-| 2 | Usage error: unknown command or option, invalid value, conflicting options (`--reference` with `--no-llm`, a model of another provider than `--ai-provider`), directory not found or not in a git checkout, a bad `.tnil` or user config, LLM stages asked for explicitly without a registry or key |
+| 2 | Usage error: unknown command or option, invalid value, conflicting options (`--reference` with `--no-llm`, a model of another provider than `--ai-provider`), directory not found or not in a git checkout, a bad `.tnil` or user config, LLM stages asked for explicitly without a registry or key, a `--resume` that is refused (see [Durable runs](#durable-runs)) |
 | 130 | Interrupted with Ctrl-C while the analysis was running (143 for SIGTERM) |
 
 `check` never fails because of findings: the score is relative to the repository, so every repository of some size has findings above 0.5.
@@ -170,6 +185,7 @@ tnil check ─> src/cli.ts (dispatch, help, version)
 - `check` gets its collaborators through `CheckDeps`; only `src/cli.ts` imports the analysis and preview modules, lazily, so `help` and `--version` load none of them.
 - Order with a preview: analysis, then the server binds, then the report is printed (it carries the graph URLs), then one stderr line with the URL of the first printed finding.
 - During the analysis Ctrl-C aborts the pipeline and the tool it is running (the pipeline runs in its own process group) through an `AbortSignal`; while the preview serves it closes the server. A second Ctrl-C exits at once.
+- `--resume` is passed to the pipeline, which checks the interrupted run in `<--out>/pipeline/progress.json` and passes it on to the LLM stage it was in (see [Durable runs](#durable-runs)); a refusal is a usage error.
 
 ## Tests
 
@@ -181,3 +197,5 @@ npm test
 
 Tests use `node:test`. `tests/settings.test.ts` covers the LLM settings (precedence, roles per provider, the per-repository confirmations); `tests/check.test.ts` drives `check` with fake `CheckDeps` (the preview decision for every flag, `CI` and terminal combination, option validation, ordering, signals); `tests/cli.test.ts` covers dispatch, help and version.
 `tests/e2e.test.ts` spawns `bin/tnil.mjs` on a temporary git repository: two JSON runs must print identical bytes, and a `--preview --port 0` run must serve the page and exit 0 on SIGINT. It is skipped when `apps/depgraph/node_modules` is missing.
+`tests/durable-e2e.test.ts` tests durability end to end, requirement by requirement (D1-D18): it runs `bin/tnil.mjs` with the LLM review, kills it at a chosen point (`TNIL_CRASH_AT=<event>:<n>`: `llm_start`, `llm_end`, `tool_start`, `tool_effect`, `tool_end`, `unit_done`, `stage_done`, which kill the pipeline's process group with SIGKILL), interrupts it with Ctrl-C, or stops it with the budget or a Claude plan limit. It then resumes the run and compares the result, the requests and the spend with an uninterrupted run. Every test runs on three harnesses with no real model (`tests/fixtures/fake-llm/`, loaded with `node --import`; one scripted reviewer, `scenario.mjs`, answers on all three): the fake harness in place of pi-durable, pi-durable with OpenRouter requests sent to a fake server in the test, and the Claude harness on a fake Claude Agent SDK that persists and resumes its sessions. It takes a few minutes and is skipped without `npm ci` in `apps/depgraph` and `apps/arch-agent`.
+`tests/replay-e2e.test.ts` replays real runs: one `tnil check` with OpenRouter and one with Claude Code on two crates of cylinder, recorded once (`tests/fixtures/replay/`, see its [README](tests/fixtures/replay/README.md)). Each must replay exactly, with the same tool calls in the same order and the same findings, also when the replay is killed mid-session and resumed. It calls no model and spends nothing.

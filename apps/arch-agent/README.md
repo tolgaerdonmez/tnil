@@ -6,7 +6,7 @@ Architecture analysis of a repository on top of our own static analysis, in thre
 2. **`analyze`, every run:** every stored rule is checked deterministically over the whole scope and each review unit (a module or a slice of a large one) gets a [dossier](#reviewer-dossier) of candidates from depgraph's combined signals (no LLM). Then one reviewer session per unit gives every candidate a verdict with the lines that show the problem, or the reason it is none, and records what it finds beyond the metrics. The report then ranks every finding deterministically ([Ranking](#ranking-and-report)): no model ranks anything.
 3. **`eval`:** scores runs against the [golden sets](../../analysis/goldens/README.md) (recall, recall of the serious items, look-alikes reported, overlap between runs).
 
-It runs [pi](https://github.com/earendil-works/pi) programmatically through its SDK (`@earendil-works/pi-coding-agent`), not the pi TUI, and traces every model call and tool call to a local [Arize Phoenix](https://github.com/Arize-ai/phoenix).
+Its agent sessions run on a durable harness (`src/harness/`): [pi](https://github.com/earendil-works/pi) through `@earendil-works/pi-durable`, or the Claude Agent SDK for `claude-code/<model>`, and every model call and tool call is traced to a local [Arize Phoenix](https://github.com/Arize-ai/phoenix). See [Durable runs](#durable-runs).
 
 ## How it works
 
@@ -34,8 +34,8 @@ analyze  analysis/rules/<repo>.yml ─> checkRule for every dependency / content
          --interface tools: the earlier reviewer (prompts/reviewer.md) with 17 analysis tools and a coverage target
 
 eval     findings.json of one or more runs + analysis/goldens/<repo>/ ─> eval-<runs>.json
-every LLM and tool call ─> src/recorder.ts (pi sessions through src/tracing-extension.ts, Claude sessions through
-                           src/backends/claude.ts) ─> OpenInference spans ─> Phoenix (http://localhost:6006)
+every LLM and tool call ─> src/recorder.ts (from the harnesses: src/harness/pi-durable.ts, src/harness/claude.ts,
+                           src/harness/common.ts) ─> OpenInference spans ─> Phoenix (http://localhost:6006)
 ```
 
 - **Scope**: every tool hides what `analysis/ignore/<repo>.yml` ignores (generated code, docs, exercise templates, migrations, translations, ...) and what its `agent` section hides from agents: by default test code, plus content the file lists (for Artemis the problem-statement assets). The `rule_sources` globs (for Artemis the ArchUnit architecture tests) stay readable so the `rules` step can read the rules they state. depgraph's graph is used without the hidden files and every edge touching them.
@@ -46,11 +46,11 @@ every LLM and tool call ─> src/recorder.ts (pi sessions through src/tracing-ex
 - **Evidence and validation**: each analysis tool result, and the dossier itself, gets an id (`E<n>`) and remembers the paths and `file:line` locations it showed. `record_verdict` and `record_finding` reject a finding (and tells the model what to fix) when an evidence id does not exist, a cited path is missing or outside the scope or not shown by the cited evidence, a line range is outside the file or overlaps no line the cited evidence showed, a `target_path` is not a file in the scope, an `import_line` is not a real dependency to `target_path`, or `rule_id` is not a registry rule. With the dossier interface a location may span at most 120 lines (the lines that show the problem, not the file), a confirmed verdict must cite lines in its candidate, and a rejected verdict needs its reason. A `target_path` given as a class name resolves to the one file of that name the citing file imports; two rule ids in one field keep the first as `rule_id` and the rest as `related_rules`. `record_registry` rejects an invalid registry, a declared rule without a `path:line` source, and a dependency, content or cycle rule that checks nothing.
 - **Cost and budget**: every assistant message's token usage and pi's catalog cost go into the LLM span, `cost.json` (per call, per agent, reviewers together) and the run summary. When `--budget-usd` or `--budget-tokens` is reached, running sessions are aborted, further tool calls are blocked, waiting units are skipped and the report is written with what was recorded. Phoenix's trace total equals `cost.json` (LLM spans report prompt tokens as input + cache reads + cache writes; roll-ups on agent and run spans use `arch.*` names).
 - **Jev compaction** (`--compact-at N`): every session the agent starts (the rule deriver and each reviewer) compacts its context once it passes N tokens, keeping the newest `--keep-recent` tokens untouched.
-  The compaction runs through [fast-jev-compaction-pi](https://github.com/zaycruz/fast-jev-compaction-pi), pinned in `package.json` and reviewed before it was added. TypeSafe's Jev decides which old tool calls and results to drop or truncate, and everything kept stays verbatim. Settings are in `.pi/fast-jev-compaction.json`.
-  It needs `TYPESAFE_API_KEY` in the environment. When the key is missing, or Jev declines or fails, pi's built-in summary runs on the session's own model, so every model call stays on the session's provider.
+  pi-durable compacts; its `beforeCompact` hook (`src/harness/jev-compaction.ts`) hands the span to the engine of [fast-jev-compaction-pi](https://github.com/zaycruz/fast-jev-compaction-pi), pinned in `package.json` and used as a library (its pi-coding-agent extension cannot load into pi-durable). TypeSafe's Jev decides which old tool calls and results to drop or truncate, and everything kept stays verbatim. Settings are in `.pi/fast-jev-compaction.json`.
+  It needs `TYPESAFE_API_KEY` in the environment. When the key is missing, or Jev declines or fails, pi-durable's own summary runs on the session's model, so every model call stays on the session's provider. A Claude session compacts on its own.
   Each compaction goes into `cost.json` (`compactions`: engine, tokens before and after, Jev's keep/drop counts) and `run.json`. Jev's tokens are priced at its catalogue price ($0.042 per 1M input).
   Evidence ids stay valid after a compaction, because the evidence registry lives in the run state, not in the model's context.
-  Measured on the three golden modules (2026-11-28), compacting at 40,000 tokens:
+  Measured on the three golden modules (2026-11-28, on the pi-coding-agent runtime tnil used before pi-durable), compacting at 40,000 tokens:
 
   | Setting | Tokens | Cost | Time | Review findings | Review-only recall |
   | --- | ---: | ---: | ---: | ---: | ---: |
@@ -172,7 +172,7 @@ npm ci
 scripts/phoenix.sh start                # http://localhost:6006, keeps running in the background
 ```
 
-The app keeps pi's agent directory in `.pi-agent/` (git-ignored, set through `PI_CODING_AGENT_DIR`), so the user's global pi packages, extensions and settings do not load into the agent.
+pi comes from this package's own dependencies (`@earendil-works/pi-durable`, `@earendil-works/pi-ai`, `@earendil-works/chord`, pinned to exact versions), never from a pi installation on the machine: no pi agent directory, settings, packages or extensions of the user load into the agent. Provider keys come from the environment only (`OPENROUTER_API_KEY`, or the key variable of a pi-ai provider such as `GEMINI_API_KEY`).
 
 `scripts/phoenix.sh start|stop|status|logs` runs Phoenix with `uvx` as a background process that survives the shell; `PHOENIX_DIR` sets its data directory (default `~/.local/share/arch-agent-phoenix`), `PHOENIX_PORT` the port (default 6006).
 
@@ -187,10 +187,11 @@ OpenRouter reserves each request's worst-case cost up front (the input plus the 
 
 ### Claude Agent SDK (`claude-code/<model>`)
 
-A model id `claude-code/<model>` (`claude-code/claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) runs the session on the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) instead of pi, with the Claude Code login of this machine (`claude auth login`); arch-agent never reads or stores a Claude credential. `newSession()` in `src/session.ts` picks the backend from the model; `src/backends/claude.ts` gives the session the same four members as a pi session (`sessionId`, `prompt`, `subscribe`, `dispose`) over one streaming-input `query()`.
+A model id `claude-code/<model>` (`claude-code/claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) runs the session on the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) instead of pi, with the Claude Code login of this machine (`claude auth login`); arch-agent never reads or stores a Claude credential. `newSession()` in `src/session.ts` picks the harness from the model; `src/harness/claude.ts` gives the session the same members as a pi-durable session (`sessionId`, `prompt`, `subscribe`, `dispose`) over one streaming-input `query()`.
 
 - **Tools**: the pi extensions that define the tools (`src/extension.ts`, the swarm's `extension.ts`) run against a shim (`src/backends/tool-bridge.ts`) that collects their tools and `tool_call` hooks; each tool keeps its handler and becomes an in-process MCP tool, its TypeBox parameters converted to Zod. The hooks (the budget block, the swarm's per-role tool check) run before every call.
-- **Isolation**: no Claude Code built-in tool (`tools: []`), only the session's own tools (`allowedTools`, `permissionMode: dontAsk`), no settings files, CLAUDE.md or auto memory, no saved transcript, arch-agent's own system prompt; the app identifies itself (`CLAUDE_AGENT_SDK_CLIENT_APP=tnil`). Model ids must be full: aliases (`haiku`, `best`, `default`) and Fable are refused, and no fallback model is set, so a run never bills a model it did not name. Thinking levels map to the SDK's `effort`.
+- **Sessions** (see [Durable runs](#durable-runs)): every session is persisted by Claude Code under a session id arch-agent chooses and journals before the first prompt, runs in `<analysed repo>/.tnil/` (an empty directory is created when missing, which git does not list), is titled `tnil · <stage> · <unit> · <run>` and tagged `tnil` (`listSessions`, `claude --resume` show them in their own entry beside the project). The transcripts are the user's: arch-agent never deletes them and never changes `CLAUDE_CONFIG_DIR`, so no second login is needed. Claude Code removes them after its `cleanupPeriodDays`; a resume of a session it has removed starts that session's work over and says so.
+- **Isolation**: no Claude Code built-in tool (`tools: []`), only the session's own tools (`allowedTools`, `permissionMode: dontAsk`), no settings files, CLAUDE.md or auto memory, arch-agent's own system prompt; the app identifies itself (`CLAUDE_AGENT_SDK_CLIENT_APP=tnil`). Model ids must be full: aliases (`haiku`, `best`, `default`) and Fable are refused, and no fallback model is set, so a run never bills a model it did not name. Thinking levels map to the SDK's `effort`.
 - **Cost**: each model request is an LLM call in `cost.json` as soon as it ends, from the final usage of its `message_delta` stream event (`includePartialMessages`), priced from its tokens (`CLAUDE_PRICES` in `src/providers.ts`). The SDK's result then carries running totals per model (`modelUsage`, cumulative across the turns of a streaming-input session), and what their sum holds beyond the sum already counted is added. All of it is labelled `costBasis: "api-equivalent estimate"`: on a Claude plan a weight, not a bill. `--budget-usd` caps it like one: once it is reached, every running Claude session is interrupted and none starts another turn. Spans, the pipeline trace and the replay are the same as for pi sessions: both backends feed `src/recorder.ts`.
 - **Plan limits** (`src/backends/usage-gate.ts`): when a rate-limit event says that the next calls would bill paid extra usage (usage credits), every Claude session of the process pauses: no new one starts, the running ones are interrupted, and the user is asked once whether to continue. An interrupted session waits for any tool it still runs before it resumes or returns. Yes resumes the interrupted sessions where they stopped; no ends the run like a budget stop, with a partial report. Under tnil the question goes to tnil's terminal through files in `TNIL_ASK_DIR` (the answer holds for the rest of the tnil run); run directly, it is asked on this process's terminal; with neither the answer is no. A plan limit reached with no extra usage allowed stops the run the same way, without waiting for the reset. There is no usage-percentage threshold. The console prints which login the SDK uses (for example "Claude plan (max)"), never the account's email, and warns when `ANTHROPIC_API_KEY` is set, since Claude Code then bills that key.
 - **Terms**: on a Claude plan the run draws from that plan's usage limits; this is meant for your own use on your own machine. For a service or shared CI use an Anthropic API key (`ANTHROPIC_API_KEY`): Anthropic does not allow products to offer claude.ai login without its approval.
@@ -227,10 +228,39 @@ npm run arch-agent -- eval --run out/artemis/<run 1> --run out/artemis/<run 2>
 | `--model <provider/id>`, `--thinking <level>` | Model (default `openrouter-env/openai/gpt-6-luna`; `claude-code/<model>` runs on the Claude Agent SDK) and thinking level (default `high` for `rules`, `medium` for reviewers) |
 | `--budget-usd <n>`, `--budget-tokens <n>` | Stop when the run's LLM cost or tokens reach the cap (defaults 1 and 40,000,000; for `claude-code` the cost is the SDK's API-equivalent estimate) |
 | `--out <dir>`, `--run-id <id>` | Output directory (default `out/<repo>/<run id>/`, git-ignored) |
+| `--resume` | `rules`, `analyze`: continue the interrupted run in `--out` (see [Durable runs](#durable-runs)); refused (exit code 2) when the journal is of another commit, model, reviewer interface, scope, `--unit-lines` or dossier size (`--candidates`, `--pairs`, `--free-reads`) |
 | `--run <dir>` (repeatable), `--goldens <dir>` | `eval`: runs to score and the golden directory (default `analysis/goldens/<repo>`) |
 | `--phoenix <url>` | Phoenix collector (default `http://localhost:6006`) |
 
 The console prints the Phoenix trace id; open Phoenix, project `arch-agent`, to see a run as one trace: the run span, the rule-deriver or the review phase with one agent span per reviewer, and every LLM and tool call under it.
+
+## Durable runs
+
+A run can be stopped anywhere (Ctrl-C, a crash, a killed process, the budget, a Claude plan limit) and continued with `--resume` without redoing finished work or spending the budget twice. Four layers, each with one owner:
+
+| Layer | What is kept | Owner |
+| --- | --- | --- |
+| Stage | which stages finished, and their outputs | the pipeline's `progress.json` ([tnil](../tnil/README.md#durable-runs)) |
+| Unit | each finished reviewer unit (and mapper group, assign job) and the stage's spend | the run journal, `journal.jsonl` (`src/journal.ts`) |
+| Session | the conversation: model answers, tool results, compaction | the harness (`src/harness/`): pi-durable's SQLite store `sessions.sqlite` in the output directory, or Claude Code's persisted session |
+| Tool call | each tool call's effect (evidence, reads, verdicts, findings, notes), once per call id | the run journal |
+
+**The harness interface** (`src/harness/types.ts`): a harness opens a session under a stable key (`review:<unit>`, `rules`, `map:mapper:<group>`, ...) and sends prompts under stable ids; the same key reopens the same session after a restart, an answered prompt is never sent again, and an interrupted one continues. Its implementations:
+
+- **pi-durable** (`src/harness/pi-durable.ts`, `@earendil-works/pi-durable` 1.9.1): commits every turn and tool call before it goes on, so a session continues from its last committed turn without asking the model again; a request the process died during is sent again once (and counted as lost, see below). tnil's tools are pi-durable tools (`replay: "safe"`), the spend comes from its generation hooks, the budget aborts the conversations, and compaction goes through `beforeCompact`.
+- **Claude Agent SDK** (`src/harness/claude.ts`): Claude Code persists the session under the id the journal holds; a prompt the process died during continues on the resumed session (`resume`) with one continuation message that repeats the prompt, so it costs one more request than pi-durable.
+- The tests' **fake harness** (`apps/tnil/tests/fixtures/fake-llm/fake-harness.mjs`) is the reference of the interface.
+
+**The journal** appends one JSON line per event, before the next step starts (`appendFileSync`; a line a crash tore is skipped):
+
+- `meta` (commit, model, interface, scope, unit and dossier size: a resume against another is refused), `resume` (each resume, with what it restored);
+- `session`: a session key with the harness's id for it and what the stage needs to rebuild its state; `ask`: each prompt a stage gives a session (a reopened session gets them again, in order); `prompt`: a prompt sent or answered by its harness;
+- `llm-start` and `llm`: each model request as it starts and as it ends, with its tokens and cost (both harnesses, compactions and Jev's filter calls too);
+- `tool`: each tool call that ran, by its call id, with its arguments and result; `read`, `rejected`: coverage reads and refused writes;
+- `unit`: each finished unit; `jev`: the filter's Jev answers; `pause`: a Claude plan limit.
+
+**A resume** (`--resume` with the same `--out`) rebuilds the deterministic part (rule checks, dossiers), then replays the journal in order (`src/harness/common.ts`): the spend, the sessions, and every tool call run again on the run state, so evidence ids, reads, verdicts and findings end exactly where the interrupted run left them. Finished units are not reviewed again; a session that was interrupted continues in its harness; a tool call the harness delivers again gets its stored result instead of running twice. The console says what was restored, for example `resumed: 1 units, 1 sessions continued, 12 tool calls replayed, $0.4000 spent before`, and the pipeline trace gets a `run.resumed` event. The spend before counts against `--budget-usd`, so a resume continues the budget; a resume with a higher `--budget-usd` continues a stage the budget stopped. A request that started and never ended (the process died while it ran) is counted in `cost.json` as `lostRequests`: its cost never reached arch-agent. A run without `--resume` starts the journal and the session store over.
+[arch-reference-agent](../arch-reference-agent/README.md) keeps the same journal and harness per run directory, and [tnil](../tnil/README.md#durable-runs) `check --resume` resumes both through the pipeline.
 
 ## Pipeline trace
 

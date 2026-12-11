@@ -16,9 +16,12 @@ import { checkGolden, evaluate, loadGoldens } from './goldens.ts';
 import { checkRule, defaultRegistryPath, loadRegistry, REPO_ROOT, toYaml } from './registry.ts';
 import { costSummary, fixFirst, fixFirstKey, ownerModules, ruleFindings, writeReport } from './report.ts';
 import { isReview, rank } from './rank.ts';
-import { planUnits, prompt, runReview } from './review.ts';
-import { setRun, type RunState } from './run-state.ts';
-import { APP, DEFAULT_MODEL, modelRuntime, newSession } from './session.ts';
+import { planUnits, prompt, restoreReview, runReview, type RestoredUnit } from './review.ts';
+import { setRun, totals, type RunState } from './run-state.ts';
+import { checkMeta, Journal } from './journal.ts';
+import { APP, DEFAULT_MODEL, closeHarnesses, modelRuntime, newSession } from './session.ts';
+import { lostRequests, replayJournal } from './harness/common.ts';
+import archAgentExtension from './extension.ts';
 import { openRouterConcurrency } from './openrouter.ts';
 import { RULES_TOOLS } from './extension.ts';
 import { initTracing } from './tracing.ts';
@@ -34,7 +37,7 @@ const { values: args } = parseArgs({
         graph: { type: 'string' }, repo: { type: 'string' }, ignore: { type: 'string' }, registry: { type: 'string' },
         lint: { type: 'string' }, scope: { type: 'string' }, modules: { type: 'string' },
         config: { type: 'string' }, 'no-config': { type: 'boolean', default: false },
-        out: { type: 'string' }, 'run-id': { type: 'string' },
+        out: { type: 'string' }, 'run-id': { type: 'string' }, resume: { type: 'boolean', default: false },
         'budget-usd': { type: 'string' }, 'budget-tokens': { type: 'string', default: '40000000' },
         model: { type: 'string', default: DEFAULT_MODEL }, thinking: { type: 'string' },
         coverage: { type: 'string', default: '0.4' }, concurrency: { type: 'string', default: '6' }, 'max-parallel-subagents': { type: 'string' }, 'unit-lines': { type: 'string', default: '12000' },
@@ -89,6 +92,9 @@ eval      score analyze runs against analysis/goldens/<repo>/ (recall, serious-i
   --budget-tokens N    stop when the run used N tokens (default 40000000)
   --out DIR            output directory (default out/<repo>/<run id>)
   --run-id ID          run id (default <command>-<timestamp>)
+  --resume             analyze: continue the interrupted run in --out from its journal (journal.jsonl): units the
+                       reviewers finished keep their findings and verdicts, the LLM spend so far counts against
+                       --budget-usd, and only the other units are reviewed
   --run DIR            eval: a run directory (repeat for several runs)
   --goldens DIR        eval: golden directory (default analysis/goldens/<repo>)
   --phoenix URL        Phoenix collector (default http://localhost:6006)`;
@@ -121,6 +127,8 @@ const dossierOpts = { files: Math.floor(num('candidates', 0)), pairs: Math.floor
 
 if (command === 'eval') { runEval(); process.exit(0); }
 if (!args.graph) { console.log(USAGE); process.exit(2); }
+if (args.resume && command === 'eval') { console.error('--resume continues an interrupted rules or analyze run'); process.exit(2); }
+if (args.resume && !args.out) { console.error('--resume needs --out <the interrupted run\'s directory>'); process.exit(2); }
 
 const analysis = new Analysis({ graphDir: args.graph, repoDir: args.repo, ignoreFile: tnil.ignoreFile, modulesFile: tnil.modulesFile });
 const runId = args['run-id'] ?? `${command}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
@@ -139,6 +147,18 @@ const run: RunState = {
 const compaction = { compactAt: Number(args['compact-at']), keepRecent: Number(args['keep-recent']) };
 if (compaction.compactAt > 0 && !process.env.TYPESAFE_API_KEY) console.log("warning: --compact-at without TYPESAFE_API_KEY: compactions use pi's built-in summary on the session model");
 setRun(run);
+// The run journal (journal.ts): a fresh run starts it over, --resume continues it. A resume must be of the same commit,
+// model, reviewer interface, scope, and units and dossiers of the same size; anything else would mix two different reviews.
+const journal = new Journal(outDir);
+if (!args.resume) journal.reset();
+run.journal = journal;
+run.journalScope = command === 'rules' ? 'rules' : 'review';
+run.resumed = !!args.resume;
+if (command === 'rules' || !args['no-review']) {
+    const review = command === 'rules' ? {} : { unitLines: opts.unitLines, dossier: dossierOpts };
+    const differs = checkMeta(journal, run.journalScope, { commit: analysis.commit, model: args.model, interface: command === 'rules' ? null : run.interface, scope: scopeText, ...review });
+    if (differs.length) { console.error(`--resume: the interrupted run in ${outDir} differs: ${differs.join('; ')}; run without --resume to start over`); process.exit(2); }
+}
 
 const tracing = initTracing({ endpoint: args.phoenix });
 const rootSpan = trace.getTracer('arch-agent').startSpan(`arch-agent ${command} ${analysis.repoName} (${scopeText})`, {
@@ -161,6 +181,8 @@ try {
     status = `error: ${(e as Error).message}`;
     console.error(e);
 } finally {
+    await closeHarnesses();
+    run.lostRequests = lostRequests(run);
     if (run.budgetExceeded) status = `stopped: ${run.budgetExceeded}`;
     // A run that stopped early or left a unit unreviewed is not a clean result.
     if (status !== 'finished' || ((extra.review ?? []) as any[]).some((r) => r.status !== 'done')) process.exitCode = 1;
@@ -180,12 +202,16 @@ async function deriveRules() {
     const { runtime, model } = await modelRuntime(args.model!);
     const system = prompt('rules.md').replaceAll('{{scope}}', scopeText).replaceAll('{{budget}}', `$${run.budget.usd}`)
         .replaceAll('{{rubric}}', readFileSync(path.join(APP, 'rubric', 'styles.md'), 'utf8'));
-    const session = await newSession({ runtime, model, thinking: args.thinking ?? 'high', systemPrompt: system, tools: RULES_TOOLS, compaction });
-    run.rootSessionId = session.sessionId;
-    run.sessions.set(session.sessionId, { agent: 'rule-deriver' });
+    if (args.resume) {
+        const r = await replayJournal(run, [archAgentExtension], (s) => run.sessions.set(s.key, { agent: 'rule-deriver' }));
+        resumedLine(0, r);
+    }
+    run.rootSessionId = 'rules';
+    run.sessions.set('rules', { agent: 'rule-deriver' });
+    const session = await newSession({ key: 'rules', runtime, model, thinking: args.thinking ?? 'high', systemPrompt: system, tools: RULES_TOOLS, compaction });
     session.subscribe((e: any) => { if (e.type === 'tool_execution_start') console.log(`  [rules] ${e.toolName} ${JSON.stringify(e.args).slice(0, 140)}`); });
-    await session.prompt(`Derive the rule registry of ${analysis.repoName} at ${analysis.commit.slice(0, 10)} for: ${scopeText}.`);
-    if (!run.registry && !run.budgetExceeded) await session.prompt('You have not recorded the registry yet. Call record_registry with every style and rule, then reply.');
+    await session.prompt(`Derive the rule registry of ${analysis.repoName} at ${analysis.commit.slice(0, 10)} for: ${scopeText}.`, 'derive');
+    if (!run.registry && !run.budgetExceeded) await session.prompt('You have not recorded the registry yet. Call record_registry with every style and rule, then reply.', 'record');
     session.dispose();
     if (!run.registry) throw new Error('no registry was recorded');
     const header = `# Architecture rule registry of ${analysis.repoName} (${scopeText}), derived by arch-agent rules (${model.provider}/${model.id}) at ${analysis.commit.slice(0, 10)}.\n# Review every rule, then set reviewed: true. Format: apps/arch-agent/README.md ("Rule registry").\n`;
@@ -256,8 +282,23 @@ async function analyze() {
     const registryText = run.registry.rules.map((r) => `- ${r.id} [${r.kind}, ${r.origin}]: ${r.statement}${r.review ? ` Review: ${r.review}` : ''}${r.except_from?.length ? ` Exempt: ${r.except_from.join(', ')}` : ''}`).join('\n');
     const system = prompt(run.interface === 'dossier' ? 'reviewer-dossier.md' : 'reviewer.md').replaceAll('{{repo}}', analysis.repoName).replaceAll('{{registry}}', `Styles: ${run.registry.styles.map((s) => `${s.name} (${s.part})`).join('; ')}\n\n${registryText}`);
     const concurrency = await openRouterConcurrency([args.model!], opts.concurrency, { budgetUsd: opts.budgetUsd });
-    extra.review = await runReview(run, units, { runtime, model, thinking: args.thinking ?? 'medium', concurrency, systemPrompt: system, compaction });
+    let done = new Map<string, RestoredUnit>();
+    if (args.resume) {
+        const r = await restoreReview(run, units);
+        done = r.done;
+        resumedLine(done.size, r.restored);
+        console.log(`resume: ${done.size} of ${units.length} units finished before the interruption; $${totals(run).cost.toFixed(4)} of the $${run.budget.usd} budget spent before${run.budgetExceeded ? ` (stopped: ${run.budgetExceeded})` : ''}`);
+    }
+    extra.review = await runReview(run, units, { runtime, model, thinking: args.thinking ?? 'medium', concurrency, systemPrompt: system, compaction, done });
     for (const k of [...run.units.keys()]) if (k.startsWith('planned:') && [...run.units.values()].filter((u) => u.id === run.units.get(k)!.id).length > 1) run.units.delete(k);
+}
+
+/** What a resume restored (D16): one line, the run's resumed entry, a pipeline trace event. */
+function resumedLine(units: number, r: { sessions: number; toolCalls: number; spentBefore: number; lost: number }) {
+    const sessions = Math.max(0, r.sessions - units);
+    console.log(`resumed: ${units} units, ${sessions} sessions continued, ${r.toolCalls} tool calls replayed, $${r.spentBefore.toFixed(4)} spent before${r.lost ? `, ${r.lost} requests lost to the interruption` : ''}`);
+    extra.resumed = { units, sessions, toolCalls: r.toolCalls, spentBefore: +r.spentBefore.toFixed(6), lostRequests: r.lost };
+    emit({ kind: 'point', phase: 'run', action: 'run.resumed', parent_id: spanId(run.rootSpan) ?? null, result: { resumed: true, ...(extra.resumed as object) } });
 }
 
 function loadLint(file: string): Map<string, LintFinding[]> {

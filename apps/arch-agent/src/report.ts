@@ -37,6 +37,7 @@ export function costSummary(run: RunState) {
             ? 'Cost of claude-code sessions is the Claude Agent SDK\'s API-equivalent estimate (costBasis), not a bill: on a Claude plan it only weighs usage. Other calls are priced by pi from its model catalog, not billed amounts.'
             : 'Cost is computed by pi from its model catalog prices (usage.cost), not billed amounts from the provider.',
         ...(estimated ? { costBasis: 'api-equivalent estimate' } : {}),
+        lostRequests: run.lostRequests ?? 0,
         budget: run.budget, budgetExceeded: run.budgetExceeded ?? null,
         wallSeconds: Math.round((Date.now() - run.startedAt) / 1000),
         total: t, byAgent, toolCalls, compactions: run.compactions ?? [], llmCalls: run.llmCalls,

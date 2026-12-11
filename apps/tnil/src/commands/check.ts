@@ -50,6 +50,7 @@ export interface CheckOptions {
     config?: string;
     noConfig: boolean;
     out?: string;
+    resume: boolean;
     verbose: boolean;
     quiet: boolean;
     noColor: boolean;
@@ -80,6 +81,7 @@ const OPTIONS = {
     config: { type: 'string' },
     'no-config': { type: 'boolean', default: false },
     out: { type: 'string' },
+    resume: { type: 'boolean', default: false },
     verbose: { type: 'boolean', short: 'v', default: false },
     quiet: { type: 'boolean', short: 'q', default: false },
     'no-color': { type: 'boolean', default: false },
@@ -126,7 +128,7 @@ export function parseCheckArgs(argv: string[], cwd: string): CheckOptions {
 
     return {
         directory, top, minScore, port, host, llm, scope, historyMonths, name, config, out, lintFindings,
-        noConfig: v['no-config'],
+        noConfig: v['no-config'], resume: v.resume,
         preview: v.preview, noPreview: v['no-preview'], json: v.json, lint: v.lint,
         verbose: v.verbose, quiet: v.quiet, noColor: v['no-color'], help: v.help,
     };
@@ -311,6 +313,7 @@ export async function check(argv: string[], io: Io, deps: CheckDeps): Promise<nu
             scope: o.scope,
             historyMonths: o.historyMonths,
             verbose: o.verbose,
+            ...(o.resume ? { resume: true } : {}),
             log: progress ? err : () => {},
             signal: signals.controller.signal,
             ...(io.confirm ? { confirm: io.confirm } : {}),

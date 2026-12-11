@@ -9,6 +9,7 @@
  *   npm run arch-reference -- compare --out <run dir> --arch-run <dir>           -> ranked.json, ranked.md
  *   npm run arch-reference -- eval    --out <run dir> [--arch-run <dir>]         golden-set location match
  */
+import { createHash } from 'node:crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { env } from 'node:process';
@@ -17,8 +18,10 @@ import { context, trace, SpanStatusCode } from '@opentelemetry/api';
 import { Analysis } from '../../arch-agent/src/analysis.ts';
 import { defaultRegistryPath, loadRegistry } from '../../arch-agent/src/registry.ts';
 import { costSummary } from '../../arch-agent/src/report.ts';
-import { checkBudget, setRun } from '../../arch-agent/src/run-state.ts';
-import { DEFAULT_MODEL, modelRuntime, newSession } from '../../arch-agent/src/session.ts';
+import { addLlmCall, checkBudget, setRun } from '../../arch-agent/src/run-state.ts';
+import { Journal } from '../../arch-agent/src/journal.ts';
+import { DEFAULT_MODEL, closeHarnesses, modelRuntime, newSession } from '../../arch-agent/src/session.ts';
+import { replayJournal } from '../../arch-agent/src/harness/common.ts';
 import { openRouterConcurrency } from '../../arch-agent/src/openrouter.ts';
 import { initTracing } from '../../arch-agent/src/tracing.ts';
 import { closeTrace, emit, pipelineParent, rootContext, setTraceComponent, setTraceRunId, spanId } from '../../arch-agent/src/pipeline-trace.ts';
@@ -49,7 +52,7 @@ const { values: args } = parseArgs({
         model: { type: 'string', default: DEFAULT_MODEL }, 'orchestrator-model': { type: 'string' }, 'map-model': { type: 'string' }, 'reduce-model': { type: 'string' }, 'compare-model': { type: 'string' }, 'assign-model': { type: 'string' }, 'findings-model': { type: 'string' }, 'synthesis-model': { type: 'string' },
         phases: { type: 'string' }, 'from-run': { type: 'string' }, 'reuse-ranking': { type: 'boolean' },
         'budget-usd': { type: 'string', default: '1' }, phoenix: { type: 'string', default: env.PHOENIX_COLLECTOR_ENDPOINT ?? 'http://localhost:6006' },
-        'no-orchestrator': { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
+        'no-orchestrator': { type: 'boolean', default: false }, resume: { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
     },
 });
 const USAGE = 'usage: npm run arch-reference -- <run|map|filter|reduce|assign|findings|synthesis|compare|eval|score> --graph <depgraph out dir> --out <run dir> [--arch-run <arch-agent run dir>]\n' +
@@ -59,7 +62,10 @@ const USAGE = 'usage: npm run arch-reference -- <run|map|filter|reduce|assign|fi
     '  --keep-min P (0.5) --jev-concurrency N (8) --model P/ID (openrouter-env/openai/gpt-6-luna; claude-code/<model> for the Claude Agent SDK)\n' +
     '  --orchestrator-model (default --map-model) --map-model --reduce-model --assign-model --findings-model --synthesis-model --compare-model\n' +
     '  --budget-usd N (1, for all phases of the run directory together) --no-orchestrator (dispatch the deterministic partition)\n' +
-    '  --registry FILE (analysis/rules/<repo>.yml) --goldens DIR (analysis/goldens/<repo>) --phoenix URL';
+    '  --registry FILE (analysis/rules/<repo>.yml) --goldens DIR (analysis/goldens/<repo>) --phoenix URL\n' +
+    '  --resume: continue the interrupted run in --out from its journal: finished phases are skipped, the map phase keeps the groups\n' +
+    '    its mappers finished, filter the Jev answers it has, assign the jobs it finished, and the spend so far counts against --budget-usd;\n' +
+    '    synthesis and compare run again when the --arch-run findings changed since they ran';
 const PHASES = ['map', 'filter', 'reduce', 'assign', 'findings', 'synthesis'];
 if (args.help || ![...PHASES, 'run', 'eval', 'score'].includes(command)) { console.log(USAGE); process.exit(args.help ? 0 : 2); }
 const num = (k: string, min: number) => { const v = Number((args as any)[k]); if (!Number.isFinite(v) || v < min) { console.error('--' + k + ' must be a number >= ' + min); process.exit(2); } return v; };
@@ -83,6 +89,10 @@ if (!graphDir) { console.log(USAGE); process.exit(2); }
 const analysis = new Analysis({ graphDir, repoDir: args.repo, ignoreFile: args.ignore });
 const outDir = path.resolve(args.out ?? path.join(APP, 'out', analysis.repoName, 'ref-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)));
 mkdirSync(outDir, { recursive: true });
+// The run journal (arch-agent's journal.ts), one per run directory: every LLM call and finished unit of work of each
+// phase as it happens. A phase run without --resume starts its own records over.
+const journal = new Journal(outDir);
+const resume = !!args.resume;
 const part = args.scope ?? meta0?.part ?? 'server';
 const graph = moduleGraph(analysis, part);
 // Under the one-command analysis (PIPELINE_* and PHOENIX_PROJECT_NAME set), the phases join the pipeline's trace and project.
@@ -108,8 +118,23 @@ const tracer = trace.getTracer('arch-reference-agent');
 const runMeta = (): any => (existsSync(path.join(outDir, 'run.json')) ? JSON.parse(readFileSync(path.join(outDir, 'run.json'), 'utf8')) : { repo: analysis.repoName, commit: analysis.commit, graphDir: path.resolve(graphDir), part, phases: {} });
 const spentBefore = (phase: string) => readdirSync(outDir).filter((f) => /^cost-.+\.json$/.test(f) && f !== 'cost-' + phase + '.json').reduce((s, f) => s + (JSON.parse(readFileSync(path.join(outDir, f), 'utf8')).total?.cost ?? 0), 0);
 
-/** One phase: a fresh run state (cost, budget, sessions), a root span, cost-<phase>.json and run.json. */
-async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Record<string, unknown>>) {
+/** The phases that rank the findings of arch-agent's run (--arch-run). */
+const RANKS_REVIEW = ['synthesis', 'compare'];
+
+/** What those phases read of arch-agent's run, as a hash; undefined without one. */
+function reviewHash(): string | undefined {
+    const dir = args['arch-run'] ?? runMeta().archRun;
+    if (!dir) return undefined;
+    const hash = createHash('sha256');
+    for (const f of ['findings.json', 'verdicts.json']) if (existsSync(path.join(dir, f))) hash.update(readFileSync(path.join(dir, f)));
+    return hash.digest('hex');
+}
+
+/**
+ * One phase: a fresh run state (cost, budget, sessions), a root span, cost-<phase>.json and run.json. review: the hash of
+ * the review the phase ranks. redo: a resume runs the phase from the start, with its spend so far still counted.
+ */
+async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Record<string, unknown>>, review?: string, redo = false) {
     const spent = spentBefore(name);
     const budget = num('budget-usd', 0.0001) - spent;
     if (budget <= 0) throw new Error('budget of $' + args['budget-usd'] + ' used up by earlier phases ($' + spent.toFixed(4) + ')');
@@ -119,6 +144,18 @@ async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Recor
         sessions: new Map(), openSubagentSpans: [], ref: { graph, dir: outDir, sessions: new Map() },
     } as any;
     setRun(run);
+    run.journal = journal;
+    run.journalScope = name;
+    run.resumed = resume && !redo;
+    if (!resume) journal.reset(name);
+    else {
+        // The spend of the interrupted attempt counts again: the phase's budget holds across the resume. The sessions and
+        // their tool calls are replayed when the phase opens its first session (session() below), once its own state exists.
+        for (const r of journal.records(name)) if (r.t === 'llm') run.llmCalls.push(r.call);
+        if (run.llmCalls.length) console.log('phase ' + name + ': resumed, $' + run.llmCalls.reduce((s, c) => s + c.cost, 0).toFixed(4) + ' spent before the interruption');
+        checkBudget(run);
+    }
+    if (review && !journal.records(name, 'meta').length) journal.append({ t: 'meta', scope: name, review });
     const root = tracer.startSpan('arch-reference ' + name + ' ' + analysis.repoName, { attributes: { 'openinference.span.kind': 'CHAIN', 'session.id': run.runId, 'input.value': name + ' ' + analysis.repoName + '@' + analysis.commit.slice(0, 10) + ', ' + outDir } }, rootContext());
     run.rootSpan = root;
     (run as any).tracePhase = name;
@@ -145,11 +182,29 @@ async function phase(name: string, fn: (run: RefRun, span: any) => Promise<Recor
 /** --max-parallel-subagents: a cap on the sessions of one pool running at once (mappers, assigners). */
 const maxParallel = args['max-parallel-subagents'] === undefined ? Infinity : Math.floor(num('max-parallel-subagents', 1));
 
-async function session(run: RefRun, role: Role, label: string, modelId: string, thinking: string, system: string, parent: any, st: Partial<ReturnType<typeof newSessionState>> = {}) {
+/** Phases whose journal was replayed in this process (once, before the phase's first session). */
+const replayed = new Set<string>();
+
+/**
+ * Opens a session of the phase under the stable key `<phase>:<id>` (id: the label unless given). On a resume, the phase's
+ * first session replays its journal first (src/harness/common.ts): every session's state and every tool call, so a
+ * session that continues sees what it recorded before the interruption.
+ */
+async function session(run: RefRun, role: Role, label: string, modelId: string, thinking: string, system: string, parent: any, st: Partial<ReturnType<typeof newSessionState>> = {}, id = label) {
+    const scope = run.journalScope ?? 'swarm';
+    if (resume && !replayed.has(scope)) {
+        replayed.add(scope);
+        const r = await replayJournal(run, [arcRefExtension], (x) => {
+            run.ref.sessions.set(x.key, newSessionState(x.state.role, x.state.st ?? {}));
+            run.sessions.set(x.key, { agent: x.state.label });
+        }, { llm: false });
+        if (r.sessions) console.log('phase ' + scope + ': resumed: ' + r.sessions + ' sessions, ' + r.toolCalls + ' tool calls replayed' + (r.lost ? ', ' + r.lost + ' requests lost to the interruption' : ''));
+    }
+    const key = scope + ':' + id;
     const { runtime, model } = await modelRuntime(modelId);
-    const s = await newSession({ runtime, model, thinking, systemPrompt: system, tools: ROLE_TOOLS[role], extensions: [arcRefExtension] });
-    run.ref.sessions.set(s.sessionId, newSessionState(role, st));
-    run.sessions.set(s.sessionId, { agent: label });
+    if (!run.ref.sessions.has(key)) run.ref.sessions.set(key, newSessionState(role, st));
+    run.sessions.set(key, { agent: label });
+    const s = await newSession({ key, state: { role, label, st }, runtime, model, thinking, systemPrompt: system, tools: ROLE_TOOLS[role], extensions: [arcRefExtension] });
     run.parentSpans.set(s.sessionId, parent);
     s.subscribe((e: any) => { if (e.type === 'tool_execution_start' && /^(record|dispatch)/.test(e.toolName)) console.log('  [' + label + '] ' + e.toolName); });
     return { s, model };
@@ -169,6 +224,8 @@ async function map(run: RefRun, root: any) {
     const span = stepSpan('map', { attributes: { 'openinference.span.kind': 'CHAIN', 'session.id': run.runId, 'input.value': graph.modules.length + ' modules, ' + n + ' groups' } }, root);
     const locOf = new Map(graph.modules.map((m) => [m.name, m]));
     const groupsInfo: Group[] = [];
+    /** Groups whose mapper finished before an interruption (--resume): group id -> its notes file. */
+    const finished = new Map(resume ? [...journal.units('map')].map(([id, r]) => [id, { notes: String(r.notes) }]) : []);
     run.ref.dispatch = async (gs) => {
         const groups: Group[] = gs.map((g) => {
             const mods = [...g.modules];
@@ -188,16 +245,22 @@ async function map(run: RefRun, root: any) {
         const worker = async () => {
             for (let g = queue.shift(); g; g = queue.shift()) {
                 const label = 'mapper:' + g.id;
+                const prior = finished.get(g.id);
+                if (prior && existsSync(path.join(outDir, prior.notes))) {
+                    acks.push({ group: g.id, notes: prior.notes, status: 'done' });
+                    console.log('  ' + label + ': done before the interruption, kept ' + prior.notes);
+                    continue;
+                }
                 if (run.budgetExceeded) { acks.push({ group: g.id, notes: '-', status: 'skipped: budget' }); continue; }
                 let status = 'done';
                 const { s } = await session(run, 'mapper', label, modelId, 'medium', prompt('mapper', { repo: analysis.repoName, reads: g.reads, searches }), span, { group: g, readLimit: g.reads, searchLimit: searches });
                 const st = run.ref.sessions.get(s.sessionId)!;
                 try {
-                    await s.prompt(['Your group ' + g.id + ': modules ' + g.modules.join(', ') + ' (' + g.files + ' files, ' + g.loc + ' LOC). Reading allowance ' + g.reads + ' files, ' + searches + ' searches.', '', 'Brief from the orchestrator: ' + g.brief, '', sliceText(graph, g.modules), '', 'Start with list_files for your modules.'].join('\n'));
+                    await s.prompt(['Your group ' + g.id + ': modules ' + g.modules.join(', ') + ' (' + g.files + ' files, ' + g.loc + ' LOC). Reading allowance ' + g.reads + ' files, ' + searches + ' searches.', '', 'Brief from the orchestrator: ' + g.brief, '', sliceText(graph, g.modules), '', 'Start with list_files for your modules.'].join('\n'), 'start');
                     for (let k = 0; k < 2 && !run.budgetExceeded; k++) {
                         const open = g.modules.filter((m) => !st.proposals.some((p) => p.module === m));
                         if (!open.length && st.items.length >= 3) break;
-                        await s.prompt((st.items.length < 3 ? 'You have recorded only ' + st.items.length + ' notes; record what you found with record_notes. ' : '') + (open.length ? 'Record a proposal for ' + open.join(', ') + ' with record_proposal. ' : '') + 'Then reply with one line.');
+                        await s.prompt((st.items.length < 3 ? 'You have recorded only ' + st.items.length + ' notes; record what you found with record_notes. ' : '') + (open.length ? 'Record a proposal for ' + open.join(', ') + ' with record_proposal. ' : '') + 'Then reply with one line.', 'more-' + k);
                     }
                 } catch (e) { status = 'error: ' + (e as Error).message; }
                 if (run.budgetExceeded) status = 'stopped: ' + run.budgetExceeded;
@@ -207,6 +270,7 @@ async function map(run: RefRun, root: any) {
                 }
                 console.log('  ' + label + ': ' + status + ', ' + st.items.length + ' notes, ' + st.proposals.length + ' proposals, ' + st.reads.size + '/' + g.reads + ' files, ' + st.searches + ' searches');
                 acks.push({ group: g.id, notes: path.relative(outDir, file), status });
+                if (status === 'done') journal.append({ t: 'unit', scope: 'map', id: g.id, status, notes: path.relative(outDir, file) });
                 s.dispose();
             }
         };
@@ -214,12 +278,24 @@ async function map(run: RefRun, root: any) {
         return acks.sort((x, y) => x.group.localeCompare(y.group));
     };
     let orchestrator = 'llm';
-    if (!args['no-orchestrator']) {
+    const groupsFile = path.join(outDir, 'groups.json');
+    if (resume && existsSync(groupsFile)) {
+        // The orchestrator dispatched its groups before the interruption: the same groups again, without the orchestrator;
+        // mappers that finished keep their notes.
+        const saved: Group[] = JSON.parse(readFileSync(groupsFile, 'utf8')).groups ?? [];
+        if (saved.length) {
+            orchestrator = 'resumed';
+            run.ref.dispatched = true;
+            console.log('map: resumed with the ' + saved.length + ' groups dispatched before the interruption, ' + [...finished.keys()].filter((id) => saved.some((g) => g.id === id)).length + ' of them finished');
+            await run.ref.dispatch(saved.map((g) => ({ id: g.id, modules: g.modules, brief: g.brief })));
+        }
+    }
+    if (!run.ref.dispatched && !args['no-orchestrator']) {
         const { s } = await session(run, 'orchestrator', 'orchestrator', args['orchestrator-model'] ?? modelId, 'low', prompt('orchestrator', { repo: analysis.repoName, n }), span);
         run.rootSessionId = s.sessionId;
         const sug = suggested.map((g, k) => '- group ' + (k + 1) + ': ' + g.join(', ') + ' (' + g.reduce((t, m) => t + (locOf.get(m)?.loc ?? 0), 0) + ' LOC)').join('\n');
-        await s.prompt(graphText(graph) + '\n\nSuggested partition into ' + n + ' groups:\n' + sug + '\n\nDispatch the ' + n + ' map subagents.');
-        if (!run.ref.dispatched && !run.budgetExceeded) await s.prompt('Call dispatch_mappers with the ' + n + ' groups and their briefs now.');
+        await s.prompt(graphText(graph) + '\n\nSuggested partition into ' + n + ' groups:\n' + sug + '\n\nDispatch the ' + n + ' map subagents.', 'dispatch');
+        if (!run.ref.dispatched && !run.budgetExceeded) await s.prompt('Call dispatch_mappers with the ' + n + ' groups and their briefs now.', 'dispatch-again');
         s.dispose();
     }
     if (!run.ref.dispatched) {
@@ -239,8 +315,11 @@ async function map(run: RefRun, root: any) {
 async function filter(run: RefRun, root: any) {
     const span = stepSpan('filter', { attributes: { 'openinference.span.kind': 'CHAIN', 'session.id': run.runId } }, root);
     const min = num('keep-min', 0);
+    // Jev answers from before an interruption (--resume) are kept; their cost is already in the phase's restored spend.
+    const known = new Map(resume ? journal.records('filter', 'jev').map((r) => [String(r.id), r.answer]) : []);
+    if (known.size) console.log('filter: ' + known.size + ' Jev answers from before the interruption');
     const res = await runFilter(path.join(outDir, 'notes'), path.join(outDir, 'filtered'), {
-        min, concurrency: Math.floor(num('jev-concurrency', 1)),
+        min, concurrency: Math.floor(num('jev-concurrency', 1)), known,
         onCall: (it, a, ms, err) => {
             emit({
                 kind: 'point', phase: 'filter', action: 'filter.decision', parent_id: spanId(span), agent: 'jev-filter', target: it.evidence?.[0]?.path, target_kind: 'file',
@@ -250,7 +329,11 @@ async function filter(run: RefRun, root: any) {
             const s = tracer.startSpan('jev:' + it.id, { attributes: { 'openinference.span.kind': 'LLM', 'llm.model_name': 'jev-latest', 'llm.provider': 'typesafe', 'session.id': run.runId, 'input.value': it.title, 'output.value': a ? 'relevant ' + a.relevant.toFixed(3) + ', ' + a.why : 'failed: ' + err, 'llm.token_count.prompt': a?.input ?? 0, 'llm.cost.total': a?.cost ?? 0, 'arch.cached': !!a?.cached } }, trace.setSpan(context.active(), span));
             if (!a) s.setStatus({ code: SpanStatusCode.ERROR, message: err ?? 'failed' });
             s.end();
-            if (a) { run.llmCalls.push({ sessionId: 'jev', agent: 'jev-filter', model: 'typesafe/jev-latest', input: a.input, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: a.input, cost: a.cost, ms, at: new Date().toISOString() }); checkBudget(run); }
+            if (a) {
+                addLlmCall(run, { sessionId: 'jev', agent: 'jev-filter', model: 'typesafe/jev-latest', input: a.input, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: a.input, cost: a.cost, ms, at: new Date().toISOString() });
+                journal.append({ t: 'jev', scope: 'filter', id: it.id, answer: a });
+                checkBudget(run);
+            }
         },
     });
     span.setAttribute('output.value', res.before + ' -> ' + res.after + ' items');
@@ -280,8 +363,8 @@ async function reduce(run: RefRun, root: any) {
     const modelId = args['reduce-model'] ?? args.model!;
     const reads = 10;
     const { s, model } = await session(run, 'reducer', 'reducer', modelId, 'high', prompt('reducer', { repo: analysis.repoName, current: current.join(', '), reads }), span, { readLimit: reads, searchLimit: 6 });
-    await s.prompt([registryText(), '', graphText(graph, 120), '', '## Filtered notes of the map subagents (' + items.length + ')', '', notesText, '', 'Design the reference architecture and record it with record_reference.'].join('\n'));
-    for (let k = 0; k < 3 && !run.ref.reference && !run.budgetExceeded; k++) await s.prompt('The reference architecture is not recorded yet. Call record_reference with the complete design (fix what the last rejection named), then reply.');
+    await s.prompt([registryText(), '', graphText(graph, 120), '', '## Filtered notes of the map subagents (' + items.length + ')', '', notesText, '', 'Design the reference architecture and record it with record_reference.'].join('\n'), 'design');
+    for (let k = 0; k < 3 && !run.ref.reference && !run.budgetExceeded; k++) await s.prompt('The reference architecture is not recorded yet. Call record_reference with the complete design (fix what the last rejection named), then reply.', 'record-' + k);
     s.dispose();
     if (!run.ref.reference) throw new Error('no reference architecture was recorded');
     const ref = run.ref.reference as Reference;
@@ -315,19 +398,28 @@ async function assign(run: RefRun, root: any) {
     run.ref.assigned = new Map();
     const byMod = new Map<string, UnitFile[]>();
     for (const f of open) (byMod.get(f.module) ?? byMod.set(f.module, []).get(f.module)!).push(f);
-    const jobs: { mod: string; fs: UnitFile[] }[] = [];
-    for (const [mod, fs] of [...byMod].sort((x, y) => x[0].localeCompare(y[0]))) for (let k = 0; k < fs.length; k += 300) jobs.push({ mod, fs: fs.slice(k, k + 300) });
+    const jobs: { mod: string; k: number; fs: UnitFile[] }[] = [];
+    for (const [mod, fs] of [...byMod].sort((x, y) => x[0].localeCompare(y[0]))) for (let k = 0; k < fs.length; k += 300) jobs.push({ mod, k, fs: fs.slice(k, k + 300) });
+    // Jobs finished before an interruption (--resume) keep what the agent assigned.
+    const finishedJobs = resume ? journal.units('assign') : new Map();
+    for (const r of finishedJobs.values()) for (const [k, t] of r.assigned ?? []) run.ref.assigned.set(k, t);
+    if (finishedJobs.size) console.log('assign: ' + finishedJobs.size + ' of ' + jobs.length + ' agent jobs finished before the interruption');
+    const jobId = (job: { mod: string; k: number }) => job.mod + '#' + job.k;
     const modelId = args['assign-model'] ?? args.model!;
     const isOpen = (f: UnitFile) => !run.ref.assigned!.has(f.path) && ![...run.ref.assigned!.keys()].some((k) => k.startsWith(f.path + '#'));
-    const runJob = async (job: { mod: string; fs: UnitFile[] }) => {
-        if (run.budgetExceeded) return;
-        const { s } = await session(run, 'assigner', 'assigner:' + job.mod, modelId, 'low', prompt('assigner', { repo: analysis.repoName }), span);
+    const runJob = async (job: { mod: string; k: number; fs: UnitFile[] }) => {
+        if (finishedJobs.has(jobId(job)) || run.budgetExceeded) return;
+        const { s } = await session(run, 'assigner', 'assigner:' + job.mod, modelId, 'low', prompt('assigner', { repo: analysis.repoName }), span, {}, 'assigner:' + jobId(job));
         const m = ref.mapping.find((x: any) => x.current === job.mod);
         const tlist = (mapped.get(job.mod) ?? []).map((t) => { const x = ref.modules.find((y: any) => y.name === t); return '- ' + t + ' (' + x.kind + '): ' + x.responsibility + ' Owns: ' + x.owns.join('; ') + '. Public interface: ' + (x.public_interface.join('; ') || 'none'); });
         const flist = job.fs.map((f) => '- ' + f.path + (f.symbols.length ? ': ' + f.symbols.slice(0, 12).map((x) => x.name).join(', ') + (f.symbols.length > 12 ? ', ...' : '') : ''));
-        await s.prompt(['Current module: ' + job.mod + (m ? ' (' + m.action + ': ' + m.detail + ')' : ''), '', 'Its target modules:', ...tlist, '', 'Files to assign (' + job.fs.length + '), with their top-level symbols:', ...flist, '', 'Assign every file with record_assignment.'].join('\n'));
-        for (let k = 0; k < 2 && job.fs.some(isOpen) && !run.budgetExceeded; k++) await s.prompt('Still unassigned: ' + job.fs.filter(isOpen).slice(0, 80).map((f) => f.path).join(', ') + '. Assign them with record_assignment, then reply done.');
+        await s.prompt(['Current module: ' + job.mod + (m ? ' (' + m.action + ': ' + m.detail + ')' : ''), '', 'Its target modules:', ...tlist, '', 'Files to assign (' + job.fs.length + '), with their top-level symbols:', ...flist, '', 'Assign every file with record_assignment.'].join('\n'), 'assign');
+        for (let k = 0; k < 2 && job.fs.some(isOpen) && !run.budgetExceeded; k++) await s.prompt('Still unassigned: ' + job.fs.filter(isOpen).slice(0, 80).map((f) => f.path).join(', ') + '. Assign them with record_assignment, then reply done.', 'still-' + k);
         s.dispose();
+        if (!run.budgetExceeded) {
+            const paths = new Set(job.fs.map((f) => f.path));
+            journal.append({ t: 'unit', scope: 'assign', id: jobId(job), status: 'done', assigned: [...run.ref.assigned!].filter(([k]) => paths.has(k.split('#')[0])) });
+        }
     };
     const queue = jobs.slice();
     const conc = await openRouterConcurrency([modelId], Math.min(4, maxParallel), { budgetUsd: run.budget.usd });
@@ -373,8 +465,8 @@ async function compare(run: RefRun, root: any) {
         '', '## arch-agent findings (' + sel.length + ' of ' + arch.findings.length + ': the review findings and the best rule-check findings, by rank)', ...sel.map((f) => archLine(f) + (must.has(f.id) ? ' [must answer]' : '')),
         ...(rejected.length ? ['', 'Candidates the arch-agent reviewers rejected as no problem (for reference):', ...rejected] : []),
         '', 'Curate the ranked list and record it with record_ranking.',
-    ].join('\n'));
-    for (let k = 0; k < 3 && !run.ref.ranking && !run.budgetExceeded; k++) await s.prompt('The ranking is not recorded yet. Call record_ranking with all items and dropped entries (fix what the last rejection named), then reply.');
+    ].join('\n'), 'rank');
+    for (let k = 0; k < 3 && !run.ref.ranking && !run.budgetExceeded; k++) await s.prompt('The ranking is not recorded yet. Call record_ranking with all items and dropped entries (fix what the last rejection named), then reply.', 'record-' + k);
     s.dispose();
     if (!run.ref.ranking) throw new Error('no ranking was recorded');
     const cur = rankItems(run.ref.ranking.items, run.ref.archFindings, ref.gaps);
@@ -411,10 +503,10 @@ async function findings(run: RefRun, root: any) {
         '', 'Rules:', ...ref.rules.map((r: any) => '- ' + r.id + ': ' + r.statement),
         '', '## Gaps (' + ref.gaps.length + ', each must end up in a finding or in dropped_gaps)', ...ref.gaps.map((g: any) => gapLine(g) + ' notes: ' + (g.notes ?? []).join(', ')),
         '', '## Filtered notes of the map subagents (' + items.length + ')', '', notesText, '', 'Record the findings with record_findings.',
-    ].join('\n'));
+    ].join('\n'), 'find');
     const open = () => { const c = new Set([...run.ref.refFindings!.flatMap((f) => f.gap_ids ?? []), ...run.ref.droppedGaps!.map((d) => d.id)]); return ref.gaps.filter((g: any) => !c.has(g.id)).map((g: any) => g.id); };
     for (let k = 0; k < 3 && (!run.ref.refFindings!.length || open().length) && !run.budgetExceeded; k++) {
-        await s.prompt(run.ref.refFindings!.length ? 'Gaps without a finding or a drop reason: ' + open().join(', ') + '. Record their findings (or drop them with the reason) with record_findings, then reply.' : 'No findings are recorded yet. Record them with record_findings (fix what the last rejection named), then reply.');
+        await s.prompt(run.ref.refFindings!.length ? 'Gaps without a finding or a drop reason: ' + open().join(', ') + '. Record their findings (or drop them with the reason) with record_findings, then reply.' : 'No findings are recorded yet. Record them with record_findings (fix what the last rejection named), then reply.', 'more-' + k);
     }
     s.dispose();
     if (!run.ref.refFindings!.length) throw new Error('no findings were recorded');
@@ -470,8 +562,8 @@ async function synthesis(run: RefRun, root: any) {
             '', '## arch-agent findings (' + sel.length + ' of ' + arch.findings.length + ': the review findings and the best rule-check findings, by rank)', ...sel.map((f) => archLine(f) + (must.has(f.id) ? ' [must answer]' : '')),
             ...(rejected.length ? ['', 'Candidates the arch-agent reviewers rejected as no problem (for reference):', ...rejected] : []),
             '', 'Merge both lists into the final ranked list and record it with record_ranking.',
-        ].join('\n'));
-        for (let k = 0; k < 3 && !run.ref.ranking && !run.budgetExceeded; k++) await ses.s.prompt('The ranking is not recorded yet. Call record_ranking with all items and dropped entries (fix what the last rejection named), then reply.');
+        ].join('\n'), 'rank');
+        for (let k = 0; k < 3 && !run.ref.ranking && !run.budgetExceeded; k++) await ses.s.prompt('The ranking is not recorded yet. Call record_ranking with all items and dropped entries (fix what the last rejection named), then reply.', 'record-' + k);
         ses.s.dispose();
         model = ses.model;
     }
@@ -527,8 +619,22 @@ try {
         const todo = command === 'run' ? listed ?? PHASES.filter((p) => p !== 'synthesis' || args['arch-run'] || meta0?.archRun) : [command];
         if (!fns[todo[0]]) throw new Error('unknown command ' + command);
         // a synthesis that reuses the recorded ranking is its own phase record, so the LLM run's cost and time stay in run.json
-        for (const p of todo) await phase(p === 'synthesis' && args['reuse-ranking'] ? 'synthesis-reuse' : p, fns[p]);
+        for (const p of todo) {
+            const name = p === 'synthesis' && args['reuse-ranking'] ? 'synthesis-reuse' : p;
+            const review = RANKS_REVIEW.includes(p) ? reviewHash() : undefined;
+            // --resume: a phase that finished before the interruption keeps its output, unless it ranked a review that has
+            // changed since (a resume continued it).
+            const outdated = resume && !!review && journal.records(name, 'meta').some((r) => r.review !== review);
+            if (outdated) {
+                const m = runMeta();
+                delete m.phases[name];
+                writeFileSync(path.join(outDir, 'run.json'), JSON.stringify(m, null, 2) + '\n');
+                journal.reset(name, ['llm', 'llm-start']);
+                console.log('phase ' + name + ': the review changed since it ran, running it again');
+            } else if (resume && runMeta().phases?.[name]?.status === 'finished') { console.log('phase ' + name + ': finished before the interruption, kept'); continue; }
+            await phase(name, fns[p], review, outdated);
+        }
         console.log('output: ' + outDir);
     }
 } catch (e) { if (!process.exitCode) process.exitCode = 1; console.error((e as Error).message); }
-finally { closeTrace(); await tracing.shutdown(); }
+finally { await closeHarnesses(); closeTrace(); await tracing.shutdown(); }
