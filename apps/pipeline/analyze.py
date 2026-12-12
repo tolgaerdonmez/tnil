@@ -10,13 +10,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 APP = Path(__file__).resolve().parent
 ROOT = APP.parents[1]
@@ -51,6 +52,9 @@ UNREAD_EXTENSIONS = {
 UNSAFE_CATEGORIES = frozenset({"tooling"})
 # Marks an output directory as this tool's, so that a run never deletes folders somebody else made.
 MARKER = ".pipeline-output"
+# Lines of an LLM stage that the user sees without --verbose: warnings, what the provider does to the run (OpenRouter's
+# limits, the Claude login and its extra usage) and why a run stopped ("stopped: ..." or "<phase> stopped: ...").
+NOTICE = re.compile(r"(warning|openrouter|claude): |([\w-]+ )?stopped: ")
 # Program a backend needs on PATH when the repository has files of its language.
 REQUIRED_PROGRAMS = {"eslint": ("npm",), "pmd": ("java",), "checkstyle": ("java",), "ruff": ("uvx",), "dart": ("dart",)}
 
@@ -256,18 +260,20 @@ def render_coverage(slug: str, commit: str, rows: List[dict], missing: List[str]
     return "\n".join(out) + "\n"
 
 
-def run(command: List[str], cwd: Path, logfile: Path, env: Optional[dict] = None, echo: Optional[str] = None) -> int:
+def run(command: List[str], cwd: Path, logfile: Path, env: Optional[dict] = None, echo: Optional[str] = None,
+        only: Optional["re.Pattern"] = None) -> int:
     """Runs ``command`` with its output in ``logfile`` (appended); with ``echo``, every line also goes to stderr as
-    ``[echo] line``."""
+    ``[echo] line``, or only the lines that start with ``only``."""
     with open(str(logfile), "a", encoding="utf-8") as handle:
         if echo is None:
             return subprocess.run(command, cwd=str(cwd), stdout=handle, stderr=subprocess.STDOUT, env=env).returncode
-        child = subprocess.Popen(command, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
-                                 universal_newlines=True, encoding="utf-8", errors="replace")
-        for line in child.stdout:
-            handle.write(line)
-            log("[%s] %s" % (echo, line.rstrip("\n")))
-        return child.wait()
+        with subprocess.Popen(command, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                              universal_newlines=True, encoding="utf-8", errors="replace") as child:
+            for line in child.stdout:
+                handle.write(line)
+                if only is None or only.match(line):
+                    log("[%s] %s" % (echo, line.rstrip("\n")))
+        return child.returncode
 
 
 def tail(path: Path, lines: int = 15) -> str:
@@ -308,6 +314,58 @@ def prepare_output(out: Path) -> None:
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+ROLES = ("reviewer", "orchestrator", "mapper", "reducer", "assigner", "finder", "synthesizer")
+# The arch-reference-agent flag of each role of the swarm (the reviewers are arch-agent's --model).
+REFERENCE_MODEL_FLAGS = (("orchestrator", "--orchestrator-model"), ("mapper", "--map-model"), ("reducer", "--reduce-model"),
+                         ("assigner", "--assign-model"), ("finder", "--findings-model"), ("synthesizer", "--synthesis-model"))
+DEFAULT_MODEL = "openrouter-env/openai/gpt-6-luna"
+
+
+def role_models(args: argparse.Namespace) -> Dict[str, str]:
+    """The model of each LLM role: its own --<role>-model, else --model."""
+    return {role: getattr(args, role + "_model", None) or args.model for role in ROLES}
+
+
+def parallel_args(args: argparse.Namespace) -> List[str]:
+    return ["--max-parallel-subagents", str(args.max_parallel_subagents)] if args.max_parallel_subagents else []
+
+
+def agent_llm_args(args: argparse.Namespace) -> List[str]:
+    """arch-agent's arguments for the review: part, the reviewers' model, the stage budget, the parallelism cap."""
+    return (["--scope", args.scope, "--model", role_models(args)["reviewer"], "--budget-usd", str(args.budget_usd)]
+            + parallel_args(args))
+
+
+def reference_llm_args(args: argparse.Namespace) -> List[str]:
+    """arch-reference-agent's model arguments: --model, then one flag per role of the swarm, the budget and the cap."""
+    models = role_models(args)
+    out = ["--model", args.model]
+    for role, flag in REFERENCE_MODEL_FLAGS:
+        out += [flag, models[role]]
+    return out + ["--budget-usd", str(args.budget_usd)] + parallel_args(args)
+
+
+def models_text(models: Dict[str, str], roles: Tuple[str, ...]) -> str:
+    """'model M' when every role uses one model, else 'models role M, ...'."""
+    used = [models[r] for r in roles]
+    if len(set(used)) == 1:
+        return "model %s" % used[0]
+    return "models " + ", ".join("%s %s" % (r, models[r]) for r in roles)
+
+
+def reference_stop(run_json: Path) -> Optional[str]:
+    """The status of the swarm phase that stopped early (budget, plan limit, declined extra usage), else None."""
+    try:
+        phases = json.loads(run_json.read_text(encoding="utf-8")).get("phases", {})
+    except (OSError, ValueError):
+        return None
+    for name, phase in phases.items():
+        status = str(phase.get("status", ""))
+        if status.startswith("stopped:"):
+            return "%s %s" % (name, status)
+    return None
 
 
 def agent_status(code: int, findings: Path, review: bool) -> Optional[str]:
@@ -466,7 +524,7 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
     elif not (AGENT / "node_modules").is_dir():
         agent_gap = "arch-agent is not installed (`npm ci` in apps/arch-agent): rule checks did not run."
     else:
-        log("[%d/%d] %s" % (next(step), steps, "reviewing with arch-agent (%s, budget $%s)" % (args.model, args.budget_usd)
+        log("[%d/%d] %s" % (next(step), steps, "reviewing with arch-agent (%s, budget $%s)" % (role_models(args)["reviewer"], args.budget_usd)
                             if args.review else "checking the architecture rules"))
         agent_log = out / "logs" / "arch-agent.log"
         command_agent = (["npm", "run", "arch-agent", "--", "analyze", "--graph", str(out / "graph")] + ignore_args + config_args
@@ -475,7 +533,7 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
         if findings_file:
             command_agent += ["--lint", str(findings_file)]
         if args.review:
-            command_agent += ["--scope", args.scope, "--model", args.model, "--budget-usd", str(args.budget_usd)]
+            command_agent += agent_llm_args(args)
             if args.trace and phoenix:
                 command_agent += ["--phoenix", phoenix]
         else:
@@ -483,35 +541,43 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
         agent_findings = out / "agent" / "findings.json"
         with trace.stage("arch-agent", "arch-agent", {"review": bool(args.review), "scope": args.scope,
                                                      "budget_usd": args.budget_usd if args.review else None}) as span:
-            code = run(command_agent, AGENT, agent_log, trace.child_env(span), echo("arch-agent"))
+            code = run(command_agent, AGENT, agent_log, trace.child_env(span),
+                       "arch-agent" if args.verbose or args.review else None, None if args.verbose else NOTICE)
             span.result = {"exit_code": code}
         status = agent_status(code, agent_findings, args.review)
         if not status:
             raise PipelineError("arch-agent failed (%s):\n%s" % (agent_log, tail(agent_log)))
         count = len(json.loads(agent_findings.read_text(encoding="utf-8")))
-        stages.append({"name": "agent", "status": status, "detail": "%d findings, part %s, model %s" % (count, args.scope, args.model)
+        stages.append({"name": "agent", "status": status, "detail": "%d findings, part %s, model %s" % (count, args.scope, role_models(args)["reviewer"])
                        if args.review else "%d rule-check findings, no review" % count})
 
     # 5. The arch-reference-agent swarm: a reference architecture and one ranked list with arch-agent's findings.
     if args.reference:
+        swarm_models = models_text(role_models(args), ROLES[1:])
         log("[%d/%d] designing the reference architecture with arch-reference-agent (%s, budget $%s)"
-            % (next(step), steps, args.model, args.budget_usd))
+            % (next(step), steps, swarm_models, args.budget_usd))
         reference_log = out / "logs" / "arch-reference-agent.log"
         command_reference = ["npm", "run", "arch-reference", "--", "run", "--graph", str(out / "graph"), "--arch-run", str(out / "agent"),
-                             "--registry", str(config["registry"]), "--scope", args.scope, "--model", args.model,
-                             "--budget-usd", str(args.budget_usd), "--out", str(out / "reference")]
+                             "--registry", str(config["registry"]), "--scope", args.scope] + reference_llm_args(args) + [
+                             "--out", str(out / "reference")]
         if args.trace and phoenix:
             command_reference += ["--phoenix", phoenix]
         with trace.stage("arch-reference", "arch-reference", {"scope": args.scope, "budget_usd": args.budget_usd}) as span:
-            code = run(command_reference, REFERENCE, reference_log, trace.child_env(span), echo("arch-reference"))
+            code = run(command_reference, REFERENCE, reference_log, trace.child_env(span), "arch-reference",
+                       None if args.verbose else NOTICE)
             span.result = {"exit_code": code}
-        if code or not (out / "reference" / "ranked.json").is_file():
+        stopped = reference_stop(out / "reference" / "run.json") if code else None
+        if stopped:
+            # A stop (budget, Claude plan limit, declined extra usage) keeps the review's findings: a partial report.
+            stages.append({"name": "reference", "status": "partial", "detail": "%s; Fix first uses the review's findings" % stopped})
+        elif code or not (out / "reference" / "ranked.json").is_file():
             raise PipelineError("arch-reference-agent failed (%s):\n%s" % (reference_log, tail(reference_log)))
-        agent_findings = out / "reference" / "ranked.json"
-        ranked = json.loads(agent_findings.read_text(encoding="utf-8"))
-        by = Counter(f.get("source", "arch-agent") for f in ranked)
-        stages.append({"name": "reference", "status": "ok", "detail": "%d ranked (%d both, %d arch-agent, %d reference), model %s"
-                       % (len(ranked), by["both"], by["arch-agent"], by["reference"], args.model)})
+        else:
+            agent_findings = out / "reference" / "ranked.json"
+            ranked = json.loads(agent_findings.read_text(encoding="utf-8"))
+            by = Counter(f.get("source", "arch-agent") for f in ranked)
+            stages.append({"name": "reference", "status": "ok", "detail": "%d ranked (%d both, %d arch-agent, %d reference), %s"
+                           % (len(ranked), by["both"], by["arch-agent"], by["reference"], swarm_models)})
 
     if agent_findings:
         with trace.stage("depgraph-join", "depgraph", {"agent_findings": str(agent_findings.relative_to(out))}) as span:
@@ -586,15 +652,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--review", action="store_true", help="run arch-agent's LLM reviewers (needs a rule registry)")
     parser.add_argument("--reference", action="store_true",
                         help="run the arch-reference-agent swarm after the review; its ranked list feeds Fix first (needs --review)")
-    parser.add_argument("--model", default="hackatum/gpt-6-luna", help="model of the LLM stages (default hackatum/gpt-6-luna)")
-    parser.add_argument("--budget-usd", type=float, default=2.0, metavar="N", help="budget of each LLM stage (default 2)")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="model of every LLM role without its own --<role>-model "
+                        "(default %s, needs OPENROUTER_API_KEY; claude-code/<model> runs on the Claude Agent SDK)" % DEFAULT_MODEL)
+    for role in ROLES:
+        parser.add_argument("--%s-model" % role, metavar="P/ID", help="model of the %s role (default --model)" % role)
+    parser.add_argument("--budget-usd", type=float, default=1.0, metavar="N", help="budget of each LLM stage (default 1)")
+    parser.add_argument("--max-parallel-subagents", type=int, metavar="N",
+                        help="cap on the LLM sessions of a stage running at once (default: each stage's own)")
     parser.add_argument("--scope", default="server", help="part of the declared modules the LLM stages review (default server)")
     parser.add_argument("--trace", action="store_true",
                         help="write the pipeline trace (trace.jsonl), export it to Phoenix and pack the replay page (apps/pipeline-replay)")
     parser.add_argument("--phoenix", default="http://localhost:6006", help="--trace: Phoenix collector (default http://localhost:6006)")
     parser.add_argument("--no-phoenix", action="store_true", help="--trace: no Phoenix export")
     parser.add_argument("--project", default="hackatum26-pipeline", help="--trace: Phoenix project (default hackatum26-pipeline)")
-    parser.add_argument("--verbose", action="store_true", help="also print every stage's output to stderr, as [stage] line")
+    parser.add_argument("--verbose", action="store_true", help="also print every stage's output to stderr, as [stage] line "
+                        "(without it only the warnings and stop reasons of the LLM stages)")
     args = parser.parse_args(argv)
     if args.reference and not args.review:
         parser.error("--reference needs --review")
@@ -602,6 +674,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--history-months must be 0 or more")
     if args.budget_usd <= 0:
         parser.error("--budget-usd must be above 0")
+    if args.max_parallel_subagents is not None and args.max_parallel_subagents < 1:
+        parser.error("--max-parallel-subagents must be 1 or more")
     try:
         return analyse(args)
     except (PipelineError, ignore_file.IgnoreError) as exc:

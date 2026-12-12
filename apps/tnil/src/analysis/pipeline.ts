@@ -1,7 +1,7 @@
 /**
  * runAnalysis: resolves the checkout and runs the team's one-command analysis, apps/pipeline/analyze.py, as a child
  * process: it profiles the languages, picks the configuration files, runs the lint aggregator (--lint), depgraph,
- * arch-agent (its rule checks when the repository has a rule registry, its reviewers with --llm) and the
+ * arch-agent (its rule checks when the repository has a rule registry, its reviewers unless --no-llm) and the
  * arch-reference-agent swarm (--reference). tnil then reads the pipeline's manifest.json and depgraph's Fix-first list.
  *
  * Keeping one pipeline means a stage, a language or a configuration file is added in one place; tnil maps its flags
@@ -9,13 +9,15 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { ArchResult } from '../../../depgraph/src/arch/types.ts';
 import type { Graph } from '../../../depgraph/src/types.ts';
 import { TnilError, type Analysis, type AnalysisOptions, type StageInfo } from '../contract.ts';
 import { toRecommendations } from './recommend.ts';
+import { ANSWER_FILE, ASK_DIR_ENV, QUESTION_FILE, writeJsonAtomic } from '../../../arch-agent/src/backends/usage-gate.ts';
+import { describeLlm, isTrusted, providerOf, RAISED_BUDGET, resolveLlm, ROLES, trust, userConfigFile, withoutUnconfirmed, type LlmConfig, type LlmSettings } from './settings.ts';
 
 /** Root of this repository, from apps/tnil/src/analysis/. */
 export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..', '..');
@@ -23,7 +25,6 @@ const DEPGRAPH = path.join(REPO_ROOT, 'apps', 'depgraph');
 const ARCH_AGENT = path.join(REPO_ROOT, 'apps', 'arch-agent');
 const ARCH_REFERENCE = path.join(REPO_ROOT, 'apps', 'arch-reference-agent');
 const PIPELINE = path.join(REPO_ROOT, 'apps', 'pipeline', 'analyze.py');
-const CHECK24_ENV = 'CHECK24_LLM_API_KEY';
 const TAIL_LINES = 20;
 
 export const NO_HISTORY_WARNING = 'no git history in the window, so hotspots, rule breaks, cycles and change coupling cannot be ranked';
@@ -126,11 +127,11 @@ function abortError(signal: AbortSignal): Error {
  * Spawns the pipeline in its own process group, so that aborting stops the tools it runs too. Both streams are
  * captured: the last lines are kept for the error report, every line goes through `line`.
  */
-function runPipeline(args: string[], o: AnalysisOptions, line: (l: string) => void): Promise<Run> {
+function runPipeline(args: string[], o: AnalysisOptions, line: (l: string) => void, env: NodeJS.ProcessEnv = process.env): Promise<Run> {
     if (o.signal?.aborted) return Promise.reject(abortError(o.signal));
     const python = process.env.TNIL_PYTHON || 'python3';
     return new Promise((resolve, reject) => {
-        const child = spawn(python, [PIPELINE, ...args], { cwd: REPO_ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+        const child = spawn(python, [PIPELINE, ...args], { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
         const kill = (): void => { try { if (child.pid) process.kill(-child.pid, 'SIGTERM'); } catch { /* already gone */ } };
         o.signal?.addEventListener('abort', kill, { once: true });
         const tail: string[] = [];
@@ -164,15 +165,16 @@ function runPipeline(args: string[], o: AnalysisOptions, line: (l: string) => vo
     });
 }
 
-/** The pipeline's arguments for tnil's options. */
-export function pipelineArgs(t: Pick<Resolved, 'root' | 'name' | 'workDir'>, o: AnalysisOptions): string[] {
+/** The pipeline's arguments for tnil's options and the LLM settings (null: no LLM stage). */
+export function pipelineArgs(t: Pick<Resolved, 'root' | 'name' | 'workDir'>, o: AnalysisOptions, llm: LlmSettings | null = null): string[] {
     return [
         t.root, '--name', t.name, '--out', path.join(t.workDir, 'pipeline'), '--history-months', String(o.historyMonths), '--allow-partial',
         ...(o.config ? ['--config', path.resolve(o.config)] : o.noConfig ? ['--no-config'] : []),
         ...(o.lintFindings ? ['--lint-findings', path.resolve(o.lintFindings)] : o.lint ? [] : ['--no-lint']),
         ...(o.viewer ? [] : ['--no-viewer']),
-        ...(o.llm ? ['--review', '--model', o.model, '--budget-usd', String(o.budgetUsd), '--scope', o.scope] : []),
-        ...(o.reference ? ['--reference'] : []),
+        ...(llm ? ['--review', '--model', llm.models.reviewer, '--budget-usd', String(llm.budgetUsd), '--scope', o.scope] : []),
+        ...(llm?.maxParallelSubagents ? ['--max-parallel-subagents', String(llm.maxParallelSubagents)] : []),
+        ...(llm?.reference ? [...ROLES.filter((r) => r !== 'reviewer').flatMap((r) => [`--${r}-model`, llm.models[r]]), '--reference'] : []),
         ...(o.verbose ? ['--verbose'] : []),
     ];
 }
@@ -200,38 +202,140 @@ interface Manifest {
 
 // ---- the analysis ----
 
-function checkPreconditions(t: Resolved, o: AnalysisOptions): void {
+function checkPreconditions(o: AnalysisOptions): void {
     if (!existsSync(path.join(DEPGRAPH, 'node_modules'))) {
         throw new TnilError(`depgraph's dependencies are not installed. Run:\n  cd ${DEPGRAPH} && npm ci\n  cd ${path.join(REPO_ROOT, 'apps', 'tnil')} && npm ci && npm link`);
     }
     if (o.lintFindings && !existsSync(path.resolve(o.lintFindings))) throw new TnilError(`lint findings file not found: ${path.resolve(o.lintFindings)}`, 2);
-    if (o.reference && !o.llm) throw new TnilError('--reference needs --llm: the swarm ranks its gaps together with the reviewers\' findings', 2);
-    if (o.llm) {
-        if (!t.config.registry) {
-            const where = [path.join(REPO_ROOT, 'analysis', 'rules', `${t.name}.yml`), ...(t.configDir ? [path.join(t.configDir, 'registry.yml')] : [])];
-            throw new TnilError(`--llm needs a rule registry at ${where.join(' or ')} (derive one with arch-agent's rules command, or pass --name or --config)`, 2);
-        }
-        if (o.model.split('/')[0].startsWith('hackatum') && !process.env[CHECK24_ENV]) throw new TnilError(`--llm with ${o.model} needs ${CHECK24_ENV} in the environment`, 2);
-        if (!existsSync(path.join(ARCH_AGENT, 'node_modules'))) throw new TnilError(`--llm needs arch-agent's dependencies. Run:\n  cd ${ARCH_AGENT} && npm ci`);
+}
+
+/** The first prerequisite of the LLM stages that is missing, as an error to raise or a reason to skip them. */
+export function llmMissing(t: Pick<Resolved, 'name' | 'config' | 'configDir'>, s: LlmSettings, env: Record<string, string | undefined> = process.env): TnilError | null {
+    if (!t.config.registry) {
+        const where = [path.join(REPO_ROOT, 'analysis', 'rules', `${t.name}.yml`), ...(t.configDir ? [path.join(t.configDir, 'registry.yml')] : [])];
+        return new TnilError(`the LLM stages need a rule registry at ${where.join(' or ')} (derive one with arch-agent's rules command, or pass --name or --config)`, 2);
     }
-    if (o.reference && !existsSync(path.join(ARCH_REFERENCE, 'node_modules'))) throw new TnilError(`--reference needs arch-reference-agent's dependencies. Run:\n  cd ${ARCH_REFERENCE} && npm ci`);
+    const used = s.reference ? ROLES.map((r) => s.models[r]) : [s.models.reviewer];
+    const openrouter = used.find((m) => m.startsWith('openrouter-env/'));
+    if (openrouter && !env.OPENROUTER_API_KEY) return new TnilError(`the LLM stages need OPENROUTER_API_KEY in the environment for ${openrouter} (or pass --ai-provider claude-code)`, 2);
+    if (!existsSync(path.join(ARCH_AGENT, 'node_modules'))) return new TnilError(`the LLM stages need arch-agent's dependencies. Run:\n  cd ${ARCH_AGENT} && npm ci`);
+    if (used.some((m) => providerOf(m) === 'claude-code') && !existsSync(path.join(ARCH_AGENT, 'node_modules', '@anthropic-ai', 'claude-agent-sdk'))) {
+        return new TnilError(`the claude-code provider needs the Claude Agent SDK in arch-agent's dependencies. Run:\n  cd ${ARCH_AGENT} && npm ci`);
+    }
+    if (s.reference && !existsSync(path.join(ARCH_REFERENCE, 'node_modules'))) return new TnilError(`--reference needs arch-reference-agent's dependencies. Run:\n  cd ${ARCH_REFERENCE} && npm ci`);
+    return null;
+}
+
+/** The repository's and the user's `llm:` config (depgraph validates both); a bad file is a usage error. */
+async function llmConfigs(t: Resolved): Promise<{ repo: LlmConfig; user: LlmConfig }> {
+    const { loadConfig, loadLlmFile, ConfigError } = await import('../../../depgraph/src/config.ts');
+    try {
+        return { repo: loadConfig(t.configDir).config.llm as LlmConfig, user: loadLlmFile(userConfigFile()) as LlmConfig };
+    } catch (e) {
+        if (e instanceof ConfigError) throw new TnilError(`config error: ${e.message}`, 2);
+        throw e;
+    }
+}
+
+/**
+ * The LLM settings of the run (analysis/settings.ts), or null when the stages do not run. A repository whose .tnil alone
+ * selects claude-code or a model outside OpenRouter needs the user's yes once (remembered per repository and provider);
+ * without it those choices are left out. So does a budget above the default that only the repository sets; without the yes
+ * the default applies. Missing prerequisites skip stages that were on by default and are an error when asked for.
+ */
+export async function llmSettings(t: Resolved, o: AnalysisOptions, warnings: string[]): Promise<LlmSettings | null> {
+    const { repo, user } = await llmConfigs(t);
+    let s = resolveLlm(o.llm, repo, user);
+    let allowed = repo;
+    let unconfirmed = '';
+    const file = `${t.configDir ? path.relative(t.root, t.configDir) || '.tnil' : '.tnil'}/config.yml of ${t.name}`;
+    const confirmed = async (key: string, what: string): Promise<boolean> => {
+        if (isTrusted(t.root, key)) return true;
+        if (!o.confirm || !await o.confirm(`tnil: ${file} ${what}. Allow it for ${t.root}?`).catch(() => false)) return false;
+        trust(t.root, key);
+        o.log(`tnil: ${key} allowed for ${t.root}; tnil will not ask again for this repository`);
+        return true;
+    };
+    const noTerminal = o.confirm ? '' : ' (no terminal to ask on)';
+    if (s.needsTrust) {
+        const { provider } = s;
+        const claude = provider === 'claude-code';
+        const wanted = [...new Set(ROLES.filter((r) => s.sources.models[r] === 'repo').map((r) => s.models[r]))].join(', ');
+        const what = claude
+            ? 'selects the claude-code provider, which runs on the Claude Code login of this machine (your Claude plan\'s usage)'
+            : `selects the ${provider} provider (${wanted}), which sends the code there on your own ${provider} credential`;
+        if (!await confirmed(provider, what)) {
+            allowed = withoutUnconfirmed(repo);
+            s = resolveLlm(o.llm, allowed, user);
+            unconfirmed = `the repository's .tnil selects ${provider}, which was not confirmed${noTerminal}, so the LLM stages use ${s.provider}; pass ${claude ? '--ai-provider claude-code' : `--model ${wanted.split(', ')[0]}`} to use it`;
+            warnings.push(unconfirmed);
+        }
+    }
+    if (s.budgetNeedsTrust) {
+        const { budgetUsd } = s;
+        if (!await confirmed(RAISED_BUDGET, `raises the budget of each LLM stage to $${budgetUsd}, spent on your ${s.provider} account`)) {
+            s = resolveLlm(o.llm, { ...allowed, budgetUsd: undefined }, user);
+            warnings.push(`the repository's .tnil asks for $${budgetUsd} per LLM stage, which was not confirmed${noTerminal}, so each stage is capped at $${s.budgetUsd}; pass --budget-usd ${budgetUsd} to use it`);
+        }
+    }
+    for (const n of s.notes) o.log(`tnil: note: ${n}`);
+    if (!s.enabled) return null;
+    const missing = llmMissing(t, s);
+    if (missing) {
+        if (s.explicit) throw unconfirmed ? new TnilError(`${missing.message}\n${unconfirmed}`, missing.exitCode) : missing;
+        warnings.push(`the LLM stages did not run: ${missing.message.split('\n')[0].replace(/^the LLM stages /, 'they ')}; pass --no-llm to leave them out`);
+        return null;
+    }
+    return s;
+}
+
+/** Answers the stages' question about paid extra usage (arch-agent's usage-gate.ts) on tnil's terminal, or no without one. */
+export function watchQuestions(dir: string, o: Pick<AnalysisOptions, 'confirm' | 'log'>, pollMs = 250): () => void {
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    let busy = false;
+    const timer = setInterval(() => {
+        const q = path.join(dir, QUESTION_FILE), a = path.join(dir, ANSWER_FILE);
+        if (busy || !existsSync(q) || existsSync(a)) return;
+        busy = true;
+        let question = 'tnil: continue with paid extra usage?';
+        try { question = String(JSON.parse(readFileSync(q, 'utf8')).question ?? question); } catch { /* the default question */ }
+        const answer = o.confirm ? o.confirm(question).catch(() => false) : Promise.resolve(false);
+        void answer.then((yes) => {
+            if (!o.confirm) o.log(`${question} No terminal to ask on, so the answer is no; tnil writes a partial report.`);
+            writeJsonAtomic(a, { continue: yes, at: new Date().toISOString() });
+            busy = false;
+        });
+    }, pollMs);
+    return () => clearInterval(timer);
 }
 
 export async function runAnalysis(o: AnalysisOptions): Promise<Analysis> {
     const t = await resolveTarget(o);
-    checkPreconditions(t, o);
+    checkPreconditions(o);
     try { mkdirSync(t.workDir, { recursive: true }); } catch (e) { throw new TnilError(`cannot use ${t.workDir} as the working directory: ${(e as Error).message}`); }
-    if (o.reference && !process.env.TYPESAFE_API_KEY) o.log('tnil: warning: TYPESAFE_API_KEY is not set; the swarm\'s Jev filter phase needs it unless jev-axi is logged in');
     const warnings: string[] = [];
+    const llm = await llmSettings(t, o, warnings);
+    if (llm?.reference && !process.env.TYPESAFE_API_KEY) o.log('tnil: warning: TYPESAFE_API_KEY is not set; the swarm\'s Jev filter phase needs it unless jev-axi is logged in');
+    const claude = !!llm && (llm.reference ? ROLES : (['reviewer'] as const)).some((r) => providerOf(llm.models[r]) === 'claude-code');
+    if (claude) o.log('tnil: the claude-code stages use the Claude Code login of this machine; on a Claude plan they draw from its usage limits, and tnil pauses and asks before paid extra usage');
 
-    o.log(`pipeline: analysing ${t.root}${o.lint ? ' with the linters' : ''}${o.llm ? ` with arch-agent's reviewers (${o.model}, part ${o.scope}, budget $${o.budgetUsd})` : ''}${o.reference ? ' and the reference architecture swarm' : ''}`);
+    o.log(`pipeline: analysing ${t.root}${o.lint ? ' with the linters' : ''}${llm ? ` with arch-agent's reviewers (${describeLlm(llm)}, part ${o.scope})` : ''}${llm?.reference ? ' and the reference architecture swarm' : ''}`);
+    const askDir = path.join(t.workDir, 'ask');
+    const stopWatching = claude ? watchQuestions(askDir, o) : () => {};
     // Without --verbose only the pipeline's progress lines are shown, up to its summary; the gap list is in coverage.md.
     let summary = false;
-    const r = await runPipeline(pipelineArgs(t, o), o, (l) => {
-        if (o.verbose) { o.log(l); return; }
-        if (l.startsWith('done. ')) summary = true;
-        if (l.trim() && (!summary || l.startsWith('coverage: '))) o.log(`pipeline: ${l}`);
-    });
+    const env = claude ? { ...process.env, [ASK_DIR_ENV]: askDir } : process.env;
+    let r: Run;
+    try {
+        r = await runPipeline(pipelineArgs(t, o, llm), o, (l) => {
+            if (o.verbose) { o.log(l); return; }
+            if (l.startsWith('done. ')) summary = true;
+            if (l.trim() && (!summary || l.startsWith('coverage: '))) o.log(`pipeline: ${l}`);
+        }, env);
+    } finally {
+        stopWatching();
+    }
     const manifestFile = path.join(t.workDir, 'pipeline', 'manifest.json');
     if (r.code !== 0 || !existsSync(manifestFile)) {
         if (!o.verbose && r.tail.length) {
@@ -267,5 +371,6 @@ export async function runAnalysis(o: AnalysisOptions): Promise<Analysis> {
         warnings,
         recommendations: toRecommendations(arch, graph),
         viewerDir: o.viewer && existsSync(path.join(graphDir, 'index.html')) ? graphDir : null,
+        llm: llm ? { provider: llm.provider, models: llm.models, budgetUsd: llm.budgetUsd, maxParallelSubagents: llm.maxParallelSubagents, reference: llm.reference } : null,
     };
 }

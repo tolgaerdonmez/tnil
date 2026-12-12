@@ -33,7 +33,7 @@ export function buildReport(a: Analysis, s: Selection, options: CheckReport['opt
     return {
         schemaVersion: 1,
         target: { name: t.name, root: t.root, scope: t.scope, commit: t.commit, sourceBase: t.sourceBase },
-        options: { top: options.top, minScore: options.minScore, lint: options.lint, llm: options.llm, reference: options.reference, historyMonths: options.historyMonths },
+        options: { top: options.top, minScore: options.minScore, lint: options.lint, llm: options.llm, reference: options.reference, aiProvider: options.aiProvider, historyMonths: options.historyMonths },
         totals: {
             files: a.totals.files, loc: a.totals.loc, modules: a.totals.modules,
             largestCycle: { groups: a.totals.largestCycle.groups, of: a.totals.largestCycle.of },

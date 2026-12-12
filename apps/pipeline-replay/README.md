@@ -12,9 +12,8 @@ The [one-command analysis](../pipeline/README.md) runs the pipeline; `--trace` r
 apps/arch-agent/scripts/phoenix.sh start                       # optional: http://localhost:6006
 ARTEMIS=/path/to/artemis   # the Artemis checkout listed in .references, see REFERENCE.md
 python3 apps/pipeline/analyze.py "$ARTEMIS" --trace           # no LLM
-# With the LLM stages, the CHECK24 key comes from a cylinder grant and reaches this command only:
-cy grant pipeline-replay --profile hackatum26-llm             # prints the grant id
-cy run --grant <id> --end-on-exit -- python3 apps/pipeline/analyze.py "$ARTEMIS" --trace --review --reference --budget-usd 1
+# With the LLM stages (GPT-6 Luna through OpenRouter by default):
+OPENROUTER_API_KEY=... python3 apps/pipeline/analyze.py "$ARTEMIS" --trace --review --reference --budget-usd 1
 open apps/pipeline/out/artemis/replay/index.html
 ```
 

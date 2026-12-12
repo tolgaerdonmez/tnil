@@ -41,6 +41,8 @@ export interface LlmCall {
     cost: number;
     ms: number;
     at: string;
+    /** How `cost` was priced when it is not a provider's bill, e.g. "api-equivalent estimate" for Claude plan sessions. */
+    costBasis?: string;
 }
 
 export interface Budget { usd: number; tokens: number }

@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -184,6 +185,64 @@ class TraceTest(unittest.TestCase):
         self.assertNotIn("PIPELINE_TRACE", env)
         self.assertEqual((env["PIPELINE_PARENT_SPAN_ID"], env["PIPELINE_TRACE_ID"], env["PIPELINE_RUN_ID"], env["PIPELINE_TRACE_FILE"]),
                          (span.id, trace.trace_id, trace.run_id, str(path)))
+
+
+
+class LlmArgumentsTest(unittest.TestCase):
+    @staticmethod
+    def args(**kw):
+        import argparse
+        base = dict(model=analyze.DEFAULT_MODEL, scope="server", budget_usd=1.0, max_parallel_subagents=None)
+        base.update({role + "_model": None for role in analyze.ROLES})
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_the_default_model_is_luna_on_openrouter(self):
+        self.assertEqual(analyze.DEFAULT_MODEL, "openrouter-env/openai/gpt-6-luna")
+        self.assertEqual(analyze.agent_llm_args(self.args()),
+                         ["--scope", "server", "--model", "openrouter-env/openai/gpt-6-luna", "--budget-usd", "1.0"])
+
+    def test_each_role_gets_its_model_and_the_cap_reaches_both_agents(self):
+        haiku, sonnet, opus = ("claude-code/claude-%s-5-5" % m for m in ("haiku", "sonnet", "opus"))
+        a = self.args(model=haiku, reducer_model=sonnet, synthesizer_model=opus, budget_usd=10.0, max_parallel_subagents=3)
+        self.assertEqual(analyze.agent_llm_args(a), ["--scope", "server", "--model", haiku, "--budget-usd", "10.0", "--max-parallel-subagents", "3"])
+        self.assertEqual(analyze.reference_llm_args(a), [
+            "--model", haiku, "--orchestrator-model", haiku, "--map-model", haiku, "--reduce-model", sonnet,
+            "--assign-model", haiku, "--findings-model", haiku, "--synthesis-model", opus,
+            "--budget-usd", "10.0", "--max-parallel-subagents", "3"])
+        self.assertEqual(analyze.models_text(analyze.role_models(a), analyze.ROLES[1:]),
+                         "models orchestrator %s, mapper %s, reducer %s, assigner %s, finder %s, synthesizer %s"
+                         % (haiku, haiku, sonnet, haiku, haiku, opus))
+        self.assertEqual(analyze.models_text(analyze.role_models(self.args()), analyze.ROLES), "model " + analyze.DEFAULT_MODEL)
+
+    def test_a_swarm_that_stopped_early_is_a_partial_stage_not_a_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run.json"
+            self.assertIsNone(analyze.reference_stop(run))
+            run.write_text(json.dumps({"phases": {"map": {"status": "finished"}, "reduce": {"status": "error: boom"}}}))
+            self.assertIsNone(analyze.reference_stop(run))
+            run.write_text(json.dumps({"phases": {"map": {"status": "finished"},
+                                                  "reduce": {"status": "stopped: paid extra usage was declined, so the Claude sessions stopped"}}}))
+            self.assertEqual(analyze.reference_stop(run), "reduce stopped: paid extra usage was declined, so the Claude sessions stopped")
+
+    def test_warnings_and_stop_reasons_of_an_llm_stage_show_without_verbose(self):
+        notices = [
+            "warning: the budget of $1 is above what is left on the OpenRouter key ($0.10)",
+            "openrouter: 1 sessions at a time instead of 6",
+            "claude: paid extra usage is next; pausing every Claude session to ask",
+            "stopped: the Claude plan's five_hour limit is reached: 0 findings (0 rejected writes)",
+            "map stopped: cost $1.01 reached the cap of $1: 3 calls",
+        ]
+        output = ["run pipeline: analyze shop", "  unit alpha: done"] + notices + ["finished: 0 findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            logfile = Path(tmp) / "stage.log"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = analyze.run([sys.executable, "-c", "print(%r)" % "\n".join(output)], Path(tmp), logfile,
+                                   echo="arch-agent", only=analyze.NOTICE)
+            self.assertEqual(code, 0)
+            self.assertEqual(stderr.getvalue().splitlines(), ["[arch-agent] " + line for line in notices])
+            self.assertEqual(logfile.read_text(encoding="utf-8").splitlines(), output)
 
 
 if __name__ == "__main__":

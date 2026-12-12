@@ -2,7 +2,7 @@
 
 A swarm of agents reads a repository's code module by module, without any static-analysis metric, and designs its **reference architecture**: the optimal structure the codebase should have. The reference is a static view (modules and packages, responsibilities, layering, allowed static dependencies, public interfaces); runtime behaviour (request or data flow, threads, deployment) is out of scope. A final agent then compares the gaps between the code and that design with [arch-agent](../arch-agent/README.md)'s findings and curates one ranked list of fixes.
 
-It runs [pi](https://github.com/earendil-works/pi) programmatically through its SDK, with arch-agent's providers (CHECK24 hackaTUM endpoint by default, OpenRouter selectable), session factory, code-reading tools and tracing: every model call, tool call and Jev call is a span in a local [Arize Phoenix](https://github.com/Arize-ai/phoenix), project `arch-reference-agent`.
+It runs [pi](https://github.com/earendil-works/pi) programmatically through its SDK, with arch-agent's providers (GPT-6 Luna through OpenRouter by default), session factory (which runs `claude-code/<model>` sessions on the Claude Agent SDK instead), code-reading tools and tracing: every model call, tool call and Jev call is a span in a local [Arize Phoenix](https://github.com/Arize-ai/phoenix), project `arch-reference-agent`.
 
 ## How it works
 
@@ -47,12 +47,11 @@ eval       golden-set location match (analysis/goldens/<repo>)              scor
 
 ## Usage
 
-Build the graph with depgraph and, for the compare phase, run arch-agent first. Under a cylinder grant (as for arch-agent):
+Build the graph with depgraph and, for the compare phase, run arch-agent first. With `OPENROUTER_API_KEY` in the environment (as for [arch-agent](../arch-agent/README.md#openrouter-default)), or with `--model claude-code/<model>` and the per-role flags on the Claude Code login of this machine:
 
 ```sh
 cd apps/arch-reference-agent && npm ci     # apps/arch-agent needs npm ci too (shared code and node_modules)
-G=$(cy grant arch-reference --profile hackatum26-llm --max-ttl 8h --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["grant"])')
-cy run --grant "$G" -- npm run arch-reference -- run --graph ../depgraph/out/artemis --arch-run ../arch-agent/out/artemis/<run> --out out/artemis/ref-1
+npm run arch-reference -- run --graph ../depgraph/out/artemis --arch-run ../arch-agent/out/artemis/<run> --out out/artemis/ref-1
 npm run arch-reference -- eval --out out/artemis/ref-1                              # golden-set location match, no LLM
 npm run arch-reference -- score --out <run> --truth <truth.json> --matches <judge.json>  # dataset score, no LLM
 ```
@@ -60,7 +59,7 @@ npm run arch-reference -- score --out <run> --truth <truth.json> --matches <judg
 Each phase also runs alone (`map`, `filter`, `reduce`, `assign`, `findings`, `synthesis`, and the earlier `compare`) on the same `--out` directory; `run` does map to synthesis (synthesis only with an arch-agent run), or the phases `--phases` lists. `--from-run <saved run>` seeds a new `--out` directory from a saved run (run.json, groups, notes, filtered notes, reference, assignment; not its cost files, so `--budget-usd` counts only the new phases), so the last steps rerun without map and reduce:
 
 ```sh
-cy run --grant "$G" -- npm run arch-reference -- run --from-run out/artemis/ref-1 --out out/artemis/ref-1-synth --phases findings,synthesis --arch-run ../arch-agent/out/artemis/<run> --budget-usd 1
+npm run arch-reference -- run --from-run out/artemis/ref-1 --out out/artemis/ref-1-synth --phases findings,synthesis --arch-run ../arch-agent/out/artemis/<run> --budget-usd 1
 ```
 
 `--reuse-ranking` (with `--phases synthesis`) recomputes `ranked.json` and `ranked.md` from the recorded ranking, without an LLM call.
@@ -72,10 +71,11 @@ cy run --grant "$G" -- npm run arch-reference -- run --from-run out/artemis/ref-
 | `--arch-run <dir>` | arch-agent run directory (compare, eval) |
 | `--scope <part>` | part of the declared modules (default `server`; ignored without a modules file) |
 | `--max-groups <n>`, `--reads <n>`, `--searches <n>`, `--concurrency <n>` | at most n map groups (15), base reading allowance in files (20, scaled per group), searches per mapper (12), mappers at a time (15) |
+| `--max-parallel-subagents <n>` | a cap on the sessions of one pool at once, mappers and assigners alike (default none: 15 mappers, 4 assigners); on OpenRouter the key's remaining limit can lower both further |
 | `--no-orchestrator` | dispatch the deterministic partition without the orchestrator agent |
 | `--keep-min <p>`, `--jev-concurrency <n>` | Jev keep threshold (0.5), parallel Jev calls (8) |
-| `--model`, `--map-model`, `--reduce-model`, `--assign-model`, `--findings-model`, `--synthesis-model`, `--compare-model` | pi models (default `hackatum/gpt-6-luna` for all; `openrouter-env/...` for code that must not go to CHECK24) |
-| `--budget-usd <n>` | cap for all phases of the run directory together (default 5; earlier phases' `cost-<phase>.json` count) |
+| `--model`, `--orchestrator-model`, `--map-model`, `--reduce-model`, `--assign-model`, `--findings-model`, `--synthesis-model`, `--compare-model` | models (default `openrouter-env/openai/gpt-6-luna` for all; the orchestrator defaults to the map model). `claude-code/<model>` runs a role on the Claude Agent SDK; tnil's `--ai-provider claude-code` gives the orchestrator, mappers, assigners and finder `claude-haiku-5-5`, the reducer `claude-sonnet-5-5` and the synthesizer `claude-opus-5-5` |
+| `--budget-usd <n>` | cap for all phases of the run directory together (default 1; earlier phases' `cost-<phase>.json` count) |
 | `--registry <file>`, `--goldens <dir>`, `--truth`, `--matches` | rule registry, golden set, dataset ground truth and judge matching |
 
 Output per run directory: `groups.json`, `notes/`, `filtered/` (with `dropped.json`, `log.md`, `jev-states/`), `reference.json`, `reference.md`, `assignment.json`, `findings-reference.json`, `findings-reference.md`, `ranked.json`, `ranked.md`, `ranking-input.json`, `cost-<phase>.json` (every model and Jev call with tokens and cost), `rejected-<phase>.json` (every rejected record with the reasons), `run.json` (status, time, cost, trace id and counts per phase), `eval.json`, `score.json`.
@@ -89,7 +89,7 @@ Output per run directory: `groups.json`, `notes/`, `filtered/` (with `dropped.js
 
 ### Findings and synthesis, ranked in Fix first (2026-11-29)
 
-Artemis, from the saved static run (`--from-run`, `--phases findings,synthesis`, CHECK24): 53 reference findings (42 high, 11 medium; $0.024, 81 s), 49 curated items (15 both / 24 arch-agent / 10 reference, 2 dropped; $0.026, 513 s); `ranked.json` adds the 1011 arch-agent findings no item cites. Golden items (19, at the cited lines) in depgraph's Fix first, built the same way (`--findings` lint, the same checkout) with `--agent-findings` arch-agent's `findings.json` (main) or this `ranked.json`:
+Artemis, from the saved static run (`--from-run`, `--phases findings,synthesis`, GPT-6 Luna): 53 reference findings (42 high, 11 medium; $0.024, 81 s), 49 curated items (15 both / 24 arch-agent / 10 reference, 2 dropped; $0.026, 513 s); `ranked.json` adds the 1011 arch-agent findings no item cites. Golden items (19, at the cited lines) in depgraph's Fix first, built the same way (`--findings` lint, the same checkout) with `--agent-findings` arch-agent's `findings.json` (main) or this `ranked.json`:
 
 | Fix first places | 5 | 10 | 15 | 20 | 50 |
 | --- | ---: | ---: | ---: | ---: | ---: |

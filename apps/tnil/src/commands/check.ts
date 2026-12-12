@@ -18,6 +18,7 @@ import {
     type Selection,
 } from '../contract.ts';
 import { CHECK_USAGE } from './help.ts';
+import { PROVIDERS, ROLES, providerOf, type LlmFlags, type Provider, type Role } from '../analysis/settings.ts';
 
 /** The functions of the analysis (B) and preview (C) packages that `check` uses; `src/cli.ts` wires the real ones. */
 export interface CheckDeps {
@@ -41,11 +42,9 @@ export interface CheckOptions {
     json: boolean;
     lint: boolean;
     lintFindings?: string;
-    llm: boolean;
-    reference: boolean;
-    model: string;
+    /** The LLM flags given; the rest comes from the .tnil and user config (analysis/settings.ts). */
+    llm: LlmFlags;
     scope: string;
-    budgetUsd: number;
     historyMonths: number;
     name?: string;
     config?: string;
@@ -67,11 +66,15 @@ const OPTIONS = {
     json: { type: 'boolean', default: false },
     lint: { type: 'boolean', default: false },
     'lint-findings': { type: 'string' },
-    llm: { type: 'boolean', default: false },
-    reference: { type: 'boolean', default: false },
-    model: { type: 'string', default: 'hackatum/gpt-6-luna' },
+    'no-llm': { type: 'boolean' },
+    reference: { type: 'boolean' },
+    'no-reference': { type: 'boolean' },
+    'ai-provider': { type: 'string' },
+    model: { type: 'string' },
+    'role-model': { type: 'string', multiple: true },
     scope: { type: 'string', default: 'server' },
-    'budget-usd': { type: 'string', default: '2' },
+    'budget-usd': { type: 'string' },
+    'max-parallel-subagents': { type: 'string' },
     'history-months': { type: 'string', default: '12' },
     name: { type: 'string' },
     config: { type: 'string' },
@@ -95,17 +98,16 @@ export function parseCheckArgs(argv: string[], cwd: string): CheckOptions {
     if (positionals.length > 1) throw new TnilError(`expected at most one directory, got ${positionals.length}: ${positionals.join(' ')}`, 2);
     if (v.preview && v['no-preview']) throw new TnilError('--preview and --no-preview cannot be used together', 2);
     if (v.lint && v['lint-findings'] !== undefined) throw new TnilError('--lint and --lint-findings cannot be used together', 2);
-    if (v.reference && !v.llm) throw new TnilError('--reference needs --llm', 2);
+    if (v.reference && v['no-reference']) throw new TnilError('--reference and --no-reference cannot be used together', 2);
+    if (v.reference && v['no-llm']) throw new TnilError('--reference needs the LLM stages, which --no-llm turns off', 2);
     if (v.config !== undefined && v['no-config']) throw new TnilError('--config and --no-config cannot be used together', 2);
 
     const top = parseTop(v.top);
     const minScore = parseNumber('--min-score', v['min-score'], (x) => x >= 0 && x <= 1, 'a number from 0 to 1');
     const port = v.port === undefined ? null : parseInteger('--port', v.port, 0, 65535);
-    const budgetUsd = parseNumber('--budget-usd', v['budget-usd'], (x) => x > 0, 'a number above 0');
     const historyMonths = parseInteger('--history-months', v['history-months'], 0, Number.MAX_SAFE_INTEGER);
     const host = nonEmpty('--host', v.host);
-    const model = nonEmpty('--model', v.model);
-    if (!/^[^/\s]+\/\S+$/.test(model)) throw new TnilError(`--model must look like <provider>/<id>, got '${model}'`, 2);
+    const llm = parseLlmFlags(v);
     const scope = nonEmpty('--scope', v.scope);
     const name = v.name === undefined ? undefined : nonEmpty('--name', v.name);
 
@@ -123,9 +125,9 @@ export function parseCheckArgs(argv: string[], cwd: string): CheckOptions {
     }
 
     return {
-        directory, top, minScore, port, host, model, scope, budgetUsd, historyMonths, name, config, out, lintFindings,
+        directory, top, minScore, port, host, llm, scope, historyMonths, name, config, out, lintFindings,
         noConfig: v['no-config'],
-        preview: v.preview, noPreview: v['no-preview'], json: v.json, lint: v.lint, llm: v.llm, reference: v.reference,
+        preview: v.preview, noPreview: v['no-preview'], json: v.json, lint: v.lint,
         verbose: v.verbose, quiet: v.quiet, noColor: v['no-color'], help: v.help,
     };
 }
@@ -137,6 +139,41 @@ export function isHelpRequest(argv: string[]): boolean {
     } catch {
         return false;
     }
+}
+
+const MODEL_ID = /^[^/\s]+\/\S+$/;
+
+function modelFlag(flag: string, s: string): string {
+    const m = nonEmpty(flag, s);
+    if (!MODEL_ID.test(m)) throw new TnilError(`${flag} must look like <provider>/<id>, got '${m}'`, 2);
+    return m;
+}
+
+/** The LLM flags; only the ones given are set, so the .tnil and user config can fill in the rest. */
+function parseLlmFlags(v: Record<string, any>): LlmFlags {
+    const f: LlmFlags = {};
+    if (v['no-llm']) f.llm = false;
+    if (v.reference) f.reference = true;
+    if (v['no-reference']) f.reference = false;
+    if (v['ai-provider'] !== undefined) {
+        if (!(PROVIDERS as readonly string[]).includes(v['ai-provider'])) throw new TnilError(`--ai-provider must be one of ${PROVIDERS.join(', ')}, got '${v['ai-provider']}'`, 2);
+        f.provider = v['ai-provider'] as Provider;
+    }
+    if (v.model !== undefined) f.model = modelFlag('--model', v.model);
+    for (const spec of (v['role-model'] ?? []) as string[]) {
+        const eq = spec.indexOf('=');
+        const role = spec.slice(0, eq).trim() as Role;
+        if (eq < 0 || !(ROLES as readonly string[]).includes(role)) throw new TnilError(`--role-model must look like <role>=<provider>/<id> with a role of ${ROLES.join(', ')}, got '${spec}'`, 2);
+        (f.roleModels ??= {})[role] = modelFlag('--role-model', spec.slice(eq + 1).trim());
+    }
+    const provider = f.provider ?? (f.model ? providerOf(f.model) : undefined);
+    for (const [what, m] of [['--model', f.model], ...Object.entries(f.roleModels ?? {}).map(([r, m]) => [`--role-model ${r}`, m])] as [string, string | undefined][]) {
+        if (m && provider && providerOf(m) !== provider) throw new TnilError(`${what} ${m} does not run on the ${provider} provider`, 2);
+    }
+    if (f.llm === false && (f.provider || f.model || f.roleModels)) throw new TnilError('--no-llm cannot be used with --ai-provider, --model or --role-model', 2);
+    if (v['budget-usd'] !== undefined) f.budgetUsd = parseNumber('--budget-usd', v['budget-usd'], (x) => x > 0, 'a number above 0');
+    if (v['max-parallel-subagents'] !== undefined) f.maxParallelSubagents = parseInteger('--max-parallel-subagents', v['max-parallel-subagents'], 1, Number.MAX_SAFE_INTEGER);
+    return f;
 }
 
 function parseTop(s: string): number | 'all' {
@@ -271,14 +308,12 @@ export async function check(argv: string[], io: Io, deps: CheckDeps): Promise<nu
             lint: o.lint,
             lintFindings: o.lintFindings,
             llm: o.llm,
-            reference: o.reference,
-            model: o.model,
             scope: o.scope,
-            budgetUsd: o.budgetUsd,
             historyMonths: o.historyMonths,
             verbose: o.verbose,
             log: progress ? err : () => {},
             signal: signals.controller.signal,
+            ...(io.confirm ? { confirm: io.confirm } : {}),
         });
         if (signals.received) return SIGNAL_EXIT[signals.received];
 
@@ -291,7 +326,8 @@ export async function check(argv: string[], io: Io, deps: CheckDeps): Promise<nu
         }
 
         const options: CheckReport['options'] = {
-            top: o.top, minScore: o.minScore, lint: o.lint || o.lintFindings !== undefined, llm: o.llm, reference: o.reference, historyMonths: o.historyMonths,
+            top: o.top, minScore: o.minScore, lint: o.lint || o.lintFindings !== undefined, llm: analysis.llm !== null, reference: !!analysis.llm?.reference,
+            aiProvider: analysis.llm?.provider ?? null, historyMonths: o.historyMonths,
         };
         const report = deps.buildReport(analysis, selection, options, server ? server.url : null);
         io.stdout.write(o.json ? deps.renderJson(report) : deps.renderText(report, { color, cwd: io.cwd }));

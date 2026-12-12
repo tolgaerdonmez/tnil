@@ -27,7 +27,7 @@ test('without .tnil every default stays as today', () => {
     assert.equal(r.dir, null);
     assert.deepEqual([r.ignoreFile, r.registryFile, r.modulesFile], [undefined, undefined, undefined]);
     assert.deepEqual(r.options, AGENT_DEFAULTS);
-    assert.deepEqual(r.options, { scope: 'server', candidates: '6', pairs: '3', 'free-reads': '6', 'budget-usd': '2' });
+    assert.deepEqual(r.options, { scope: 'server', candidates: '6', pairs: '3', 'free-reads': '6', 'budget-usd': '1' });
     assert.equal(r.echo, null);
 });
 

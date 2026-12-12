@@ -157,7 +157,7 @@ class ValidationTest(unittest.TestCase):
     def test_errors_name_file_and_key(self):
         cases = [
             ("version: 2\n", "config.yml: version: must be 1, got 2"),
-            ("lnit: {}\n", "config.yml: lnit: unknown key (known: version, lint, history, clustering, groups, drift, signals, fixFirst, rules, agent)"),
+            ("lnit: {}\n", "config.yml: lnit: unknown key (known: version, lint, history, clustering, groups, drift, signals, fixFirst, rules, agent, llm)"),
             ("lint: {backend: [pmd]}\n", "config.yml: lint.backend: unknown key (known: backends, rulesets, tests, exclude, rules, toolsByLanguage, tools)"),
             ("lint: {backends: pmd}\n", "config.yml: lint.backends: must be a list of non-empty strings"),
             ("lint: {backends: [pdm]}\n", "config.yml: lint.backends: unknown value 'pdm' (known: eslint, pmd, checkstyle, lizard, ruff, dart)"),

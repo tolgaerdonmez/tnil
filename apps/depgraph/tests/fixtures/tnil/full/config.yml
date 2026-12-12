@@ -76,3 +76,12 @@ agent:
   pairs: 3
   freeReads: 6
   budgetUsd: 2
+llm:
+  enabled: true
+  reference: true
+  provider: claude-code
+  models:
+    reviewer: claude-code/claude-haiku-5-5
+    synthesizer: claude-code/claude-opus-5-5
+  budgetUsd: 10
+  maxParallelSubagents: 4

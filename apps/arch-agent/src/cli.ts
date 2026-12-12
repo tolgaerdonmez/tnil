@@ -18,7 +18,8 @@ import { costSummary, fixFirst, fixFirstKey, ownerModules, ruleFindings, writeRe
 import { isReview, rank } from './rank.ts';
 import { planUnits, prompt, runReview } from './review.ts';
 import { setRun, type RunState } from './run-state.ts';
-import { APP, modelRuntime, newSession } from './session.ts';
+import { APP, DEFAULT_MODEL, modelRuntime, newSession } from './session.ts';
+import { openRouterConcurrency } from './openrouter.ts';
 import { RULES_TOOLS } from './extension.ts';
 import { initTracing } from './tracing.ts';
 import { closeTrace, emit, phase, pipelineParent, rootContext, setTraceRunId, spanId } from './pipeline-trace.ts';
@@ -35,8 +36,8 @@ const { values: args } = parseArgs({
         config: { type: 'string' }, 'no-config': { type: 'boolean', default: false },
         out: { type: 'string' }, 'run-id': { type: 'string' },
         'budget-usd': { type: 'string' }, 'budget-tokens': { type: 'string', default: '40000000' },
-        model: { type: 'string', default: 'hackatum/gpt-6-luna' }, thinking: { type: 'string' },
-        coverage: { type: 'string', default: '0.4' }, concurrency: { type: 'string', default: '6' }, 'unit-lines': { type: 'string', default: '12000' },
+        model: { type: 'string', default: DEFAULT_MODEL }, thinking: { type: 'string' },
+        coverage: { type: 'string', default: '0.4' }, concurrency: { type: 'string', default: '6' }, 'max-parallel-subagents': { type: 'string' }, 'unit-lines': { type: 'string', default: '12000' },
         'no-review': { type: 'boolean', default: false }, write: { type: 'boolean', default: false },
         interface: { type: 'string', default: 'dossier' }, candidates: { type: 'string' }, pairs: { type: 'string' }, 'free-reads': { type: 'string' },
         'compact-at': { type: 'string', default: '0' }, 'keep-recent': { type: 'string', default: '12000' },
@@ -74,14 +75,17 @@ eval      score analyze runs against analysis/goldens/<repo>/ (recall, serious-i
   --free-reads N       dossier: files a reviewer may read beyond its candidates (default 6)
   --coverage X         tools interface: weighted coverage target per unit (default 0.4)
   --concurrency N      reviewers at a time (default 6)
+  --max-parallel-subagents N
+                       cap on the sessions running at once, below --concurrency (default: no cap)
   --unit-lines N       largest unit in code lines before a module is split (default 12000)
   --no-review          analyze: deterministic checks and dossiers only
   --compact-at N       compact a session's context once it passes N tokens, with Jev deciding what to drop
                        (fast-jev-compaction-pi; needs TYPESAFE_API_KEY, else pi's summary on the same model); 0 = off (default)
   --keep-recent N      tokens of the newest context a compaction keeps untouched (default 12000)
-  --model P/ID         pi model (default hackatum/gpt-6-luna, CHECK24 key from cylinder)
+  --model P/ID         model (default openrouter-env/openai/gpt-6-luna, needs OPENROUTER_API_KEY; claude-code/<model>
+                       runs on the Claude Agent SDK with this machine's Claude Code login)
   --thinking LEVEL     off..max (default: high for rules, medium for reviewers)
-  --budget-usd N       stop when the LLM cost reaches N dollars (default 2)
+  --budget-usd N       stop when the LLM cost reaches N dollars (default 1; for claude-code an API-equivalent estimate)
   --budget-tokens N    stop when the run used N tokens (default 40000000)
   --out DIR            output directory (default out/<repo>/<run id>)
   --run-id ID          run id (default <command>-<timestamp>)
@@ -110,7 +114,8 @@ const num = (name: string, min: number, max = Infinity) => {
     if (!Number.isFinite(v) || v < min || v > max) { console.error(`--${name} must be a number from ${min}${max < Infinity ? ` to ${max}` : ''}, got ${args[name as keyof typeof args]}`); process.exit(2); }
     return v;
 };
-const opts = { budgetUsd: num('budget-usd', 0.0001), budgetTokens: num('budget-tokens', 1), coverage: num('coverage', 0, 1), concurrency: Math.floor(num('concurrency', 1)), unitLines: num('unit-lines', 100) };
+const maxParallel = args['max-parallel-subagents'] === undefined ? Infinity : Math.floor(num('max-parallel-subagents', 1));
+const opts = { budgetUsd: num('budget-usd', 0.0001), budgetTokens: num('budget-tokens', 1), coverage: num('coverage', 0, 1), concurrency: Math.min(Math.floor(num('concurrency', 1)), maxParallel), unitLines: num('unit-lines', 100) };
 if (!['dossier', 'tools'].includes(args.interface!)) { console.error(`--interface must be dossier or tools, got ${args.interface}`); process.exit(2); }
 const dossierOpts = { files: Math.floor(num('candidates', 0)), pairs: Math.floor(num('pairs', 0)), freeReads: Math.floor(num('free-reads', 0)) };
 
@@ -250,7 +255,8 @@ async function analyze() {
     const { runtime, model } = await modelRuntime(args.model!);
     const registryText = run.registry.rules.map((r) => `- ${r.id} [${r.kind}, ${r.origin}]: ${r.statement}${r.review ? ` Review: ${r.review}` : ''}${r.except_from?.length ? ` Exempt: ${r.except_from.join(', ')}` : ''}`).join('\n');
     const system = prompt(run.interface === 'dossier' ? 'reviewer-dossier.md' : 'reviewer.md').replaceAll('{{repo}}', analysis.repoName).replaceAll('{{registry}}', `Styles: ${run.registry.styles.map((s) => `${s.name} (${s.part})`).join('; ')}\n\n${registryText}`);
-    extra.review = await runReview(run, units, { runtime, model, thinking: args.thinking ?? 'medium', concurrency: opts.concurrency, systemPrompt: system, compaction });
+    const concurrency = await openRouterConcurrency([args.model!], opts.concurrency, { budgetUsd: opts.budgetUsd });
+    extra.review = await runReview(run, units, { runtime, model, thinking: args.thinking ?? 'medium', concurrency, systemPrompt: system, compaction });
     for (const k of [...run.units.keys()]) if (k.startsWith('planned:') && [...run.units.values()].filter((u) => u.id === run.units.get(k)!.id).length > 1) run.units.delete(k);
 }
 

@@ -31,8 +31,12 @@ export function costSummary(run: RunState) {
     const toolCalls: Record<string, number> = {};
     // The dossier is registered as evidence so its lines can be cited; it is the first message, not a tool call.
     for (const e of run.evidence.values()) if (e.tool !== 'dossier') toolCalls[e.tool] = (toolCalls[e.tool] ?? 0) + 1;
+    const estimated = run.llmCalls.some((c) => c.costBasis);
     return {
-        note: 'Cost is computed by pi from its model catalog prices (usage.cost), not billed amounts from the provider.',
+        note: estimated
+            ? 'Cost of claude-code sessions is the Claude Agent SDK\'s API-equivalent estimate (costBasis), not a bill: on a Claude plan it only weighs usage. Other calls are priced by pi from its model catalog, not billed amounts.'
+            : 'Cost is computed by pi from its model catalog prices (usage.cost), not billed amounts from the provider.',
+        ...(estimated ? { costBasis: 'api-equivalent estimate' } : {}),
         budget: run.budget, budgetExceeded: run.budgetExceeded ?? null,
         wallSeconds: Math.round((Date.now() - run.startedAt) / 1000),
         total: t, byAgent, toolCalls, compactions: run.compactions ?? [], llmCalls: run.llmCalls,
