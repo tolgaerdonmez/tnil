@@ -64,6 +64,9 @@ a flag wins over the repository's file, which wins over yours. --reference, --ai
       --no-config          use no .tnil directory, only the files chosen by --name
       --out <dir>          working directory for the analysis files
                            (default \${XDG_CACHE_HOME:-~/.cache}/tnil/<name>-<hash>)
+      --resume             continue the run in the working directory that was interrupted or crashed, with the
+                           same options: finished stages, reviewed units, mapper notes and the LLM spend so far
+                           are kept, and each stage's budget counts what it spent before
   -v, --verbose            forward the output of the tools to stderr
   -q, --quiet              no progress lines on stderr
       --no-color           plain text (also with NO_COLOR set or when stdout is not a terminal)
@@ -87,7 +90,8 @@ Ctrl-C; each printed finding links to its place in the graph.
 
 Exit codes: 0 analysis done (also with no finding above the bar, and after Ctrl-C ended the preview),
 1 analysis or preview failed, 2 usage error (also: directory not found or not in a git checkout, a bad .tnil
-config, or a missing prerequisite of LLM stages asked for explicitly), 130 interrupted during the analysis.
+config, a missing prerequisite of LLM stages asked for explicitly, or --resume with no interrupted run or with
+other options, another commit or changed configuration files), 130 interrupted during the analysis.
 `;
 
 export const AGENT_SKILL_USAGE = `usage: tnil agent-skill [--install [--dir <path>] [--target agents|claude|both] [--force]]

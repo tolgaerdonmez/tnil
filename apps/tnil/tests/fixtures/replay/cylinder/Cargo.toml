@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["crates/cylinder-plugin-sdk", "crates/cylinder-plugin-host"]

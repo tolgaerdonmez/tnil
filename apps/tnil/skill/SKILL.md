@@ -38,3 +38,4 @@ Each entry of `findings` has:
 5. Report the finding, what you changed and the score before and after.
 
 Exit codes: 0 analysis done (also with no findings), 1 analysis failed, 2 wrong usage.
+A run that was interrupted or failed partway can be continued with the same command plus `--resume`: finished work and the money already spent are kept.

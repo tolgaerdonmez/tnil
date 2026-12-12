@@ -1,0 +1,4 @@
+modules:
+  - name: server
+    scope: ['crates/**']
+    module: '^crates/(?<module>[^/]+)/'

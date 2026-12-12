@@ -6,6 +6,7 @@
 import { Type } from 'typebox';
 import { normalise } from '../../arch-agent/src/analysis.ts';
 import * as T from '../../arch-agent/src/tools.ts';
+import { addRejected } from '../../arch-agent/src/run-state.ts';
 import { moduleOf, scopeFiles } from './graph.ts';
 import { CATEGORIES, INTENDED, validateItem, validateProposal, writeNotes, type NoteItem, type Proposal } from './notes.ts';
 import { ACTIONS, EXTERNAL_KINDS, GAP_KINDS, MODULE_KINDS, SEVERITY, validateReference } from './reference.ts';
@@ -29,7 +30,7 @@ function stateOf(run: RefRun, ctx: any): SessionState {
     return s;
 }
 function reject(run: RefRun, errors: string[], input: unknown) {
-    run.rejected.push({ at: new Date().toISOString(), errors, input });
+    addRejected(run, { at: new Date().toISOString(), errors, input });
     return text('REJECTED, nothing written. Fix and call again:\n- ' + errors.join('\n- '), { rejected: true });
 }
 /** A reading tool's output: what it showed becomes citable for this session. */
@@ -66,6 +67,8 @@ export default function arcRefExtension(pi: any) {
     // ---- orchestrator ---------------------------------------------------------------------------------
     pi.registerTool({
         name: 'dispatch_mappers', label: 'Dispatch the map subagents',
+        // It runs the mappers: a resume restores them from the map phase's groups.json and journal, never by running it again.
+        replay: false,
         description: 'Start one map subagent per group, all in parallel, and wait for them. Give exactly the required number of groups; every module in exactly one group, each with a brief. Returns only the path of each group\'s notes file and its status: you never see what the subagents write.',
         parameters: Type.Object({
             groups: Type.Array(Type.Object({
@@ -182,7 +185,7 @@ export default function arcRefExtension(pi: any) {
                 s.items.push(item);
                 ok.push(item.id);
             }
-            if (bad.length) run.rejected.push({ at: new Date().toISOString(), errors: bad, input: p });
+            if (bad.length) addRejected(run, { at: new Date().toISOString(), errors: bad, input: p });
             writeNotes(run.ref.dir, g, s);
             return text((ok.length ? 'recorded ' + ok.join(', ') + '. ' : '') + (bad.length ? 'REJECTED ' + (p.items.length - ok.length) + ' item(s), fix and record them again:\n- ' + bad.join('\n- ') : '') + '\nNotes so far: ' + s.items.length + '; proposals for ' + (s.proposals.map((x) => x.module).join(', ') || 'none') + ' of ' + g.modules.join(', ') + '. Reading: ' + s.reads.size + '/' + s.readLimit + ' files.', { recorded: ok.length, rejected: bad.length > 0 });
         },

@@ -5,7 +5,7 @@
  * (apps/pipeline-replay) sets PIPELINE_TRACE_FILE, PIPELINE_RUN_ID, PIPELINE_TRACE_ID and PIPELINE_PARENT_SPAN_ID so that
  * every component writes into one log under one run id.
  *
- * arch-agent already exports OpenTelemetry spans to Phoenix (tracing.ts, tracing-extension.ts). Its events reuse those
+ * arch-agent already exports OpenTelemetry spans to Phoenix (tracing.ts, recorder.ts). Its events reuse those
  * spans' ids, so a span in the event log and the same span in Phoenix have one id, and with PIPELINE_TRACE_ID the
  * agent's spans join the pipeline's trace (rootContext). pi may load the extensions as separate module instances,
  * so the writer lives on globalThis like the run state.

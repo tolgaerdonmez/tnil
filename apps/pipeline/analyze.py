@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -52,6 +53,12 @@ UNREAD_EXTENSIONS = {
 UNSAFE_CATEGORIES = frozenset({"tooling"})
 # Marks an output directory as this tool's, so that a run never deletes folders somebody else made.
 MARKER = ".pipeline-output"
+# The run's progress (run id, what it runs on, the stages it finished), rewritten after every stage, so that --resume
+# continues an interrupted run where it stopped.
+PROGRESS = "progress.json"
+# Arguments that may differ between a run and its resume: they change neither what is analysed nor how.
+# A resume may raise the budget (a stage the budget stopped continues with more) and change what is printed.
+RESUME_FREE = frozenset({"resume", "verbose", "no_viewer", "budget_usd"})
 # Lines of an LLM stage that the user sees without --verbose: warnings, what the provider does to the run (OpenRouter's
 # limits, the Claude login and its extra usage) and why a run stopped ("stopped: ..." or "<phase> stopped: ...").
 NOTICE = re.compile(r"(warning|openrouter|claude): |([\w-]+ )?stopped: ")
@@ -105,6 +112,10 @@ def finish_trace(trace: Trace, out: Path, phoenix: Optional[str]) -> None:
 
 class PipelineError(Exception):
     """A problem that stops the run; the message says what to do."""
+
+
+class ResumeError(PipelineError):
+    """--resume refused: no interrupted run, or not the same run (exit code 2)."""
 
 
 def log(message: str) -> None:
@@ -305,7 +316,7 @@ def prepare_output(out: Path) -> None:
     for stale in ("profile", "lint", "graph", "agent", "reference", "logs"):
         shutil.rmtree(str(out / stale), ignore_errors=True)
     shutil.rmtree(str(out / "replay"), ignore_errors=True)
-    for name in ("coverage.md", "manifest.json", "trace.jsonl"):
+    for name in ("coverage.md", "manifest.json", "trace.jsonl", PROGRESS):
         if (out / name).exists():
             (out / name).unlink()
     for name in ("profile", "logs"):
@@ -314,6 +325,133 @@ def prepare_output(out: Path) -> None:
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def settings_hash(directory: Optional[Path]) -> Optional[str]:
+    """The hash of what the .tnil directory's config.yml says about the analysis, without the budgets, which a resume may
+    raise; None when it says nothing else. A file outside the YAML subset read here is hashed whole."""
+    path = directory / tnil_config.CONFIG_FILE if directory else None
+    if not path or not path.is_file():
+        return None
+    try:
+        raw = ignore_file.parse_yaml(path.read_text(encoding="utf-8"), extended=True)
+    except ignore_file.IgnoreError:
+        return sha256(path)
+    if not isinstance(raw, dict):
+        return None
+    raw.pop("version", None)
+    for name in ("agent", "llm"):
+        section = raw.get(name)
+        if isinstance(section, dict):
+            section.pop("budgetUsd", None)
+        if not section:
+            raw.pop(name, None)
+    return hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest() if raw else None
+
+
+def fingerprint(args: argparse.Namespace, root: Path) -> dict:
+    """What a resume must share with the interrupted run: every argument but those in RESUME_FREE, paths absolute."""
+    out = {}
+    for key, value in sorted(vars(args).items()):
+        if key in RESUME_FREE:
+            continue
+        if key in ("repo", "out", "config", "lint_findings") and value:
+            value = str(root) if key == "repo" else str(Path(value).resolve())
+        out[key] = value
+    return out
+
+
+def save_progress(out: Path, progress: dict) -> None:
+    """Writes progress.json atomically, so a crash never leaves half a file."""
+    tmp = out / (PROGRESS + ".tmp")
+    tmp.write_text(json.dumps(progress, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(out / PROGRESS))
+
+
+def load_progress(out: Path) -> Optional[dict]:
+    try:
+        return json.loads((out / PROGRESS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True
+    return True
+
+
+def resume_progress(out: Path, args: argparse.Namespace, root: Path, commit: str) -> dict:
+    """The progress of the interrupted run in ``out``, checked: it did not finish, it does not run any more, and it
+    analysed the same commit with the same arguments."""
+    progress = load_progress(out)
+    if not progress or not (out / MARKER).is_file():
+        raise ResumeError("--resume: no interrupted run in %s; run without --resume" % out)
+    if progress.get("status") == "done":
+        raise ResumeError("--resume: run %s in %s finished; run without --resume for a new one" % (progress.get("run_id"), out))
+    pid = progress.get("pid")
+    if isinstance(pid, int) and pid != os.getpid() and alive(pid):
+        raise ResumeError("--resume: run %s is still running (pid %d)" % (progress.get("run_id"), pid))
+    if progress.get("commit") != commit:
+        raise ResumeError("--resume: run %s analysed commit %s, the checkout is at %s now; run without --resume"
+                            % (progress.get("run_id"), str(progress.get("commit"))[:10], commit[:10]))
+    now = fingerprint(args, root)
+    before = progress.get("fingerprint") or {}
+    differs = sorted(k for k in set(now) | set(before) if now.get(k) != before.get(k))
+    if differs:
+        raise ResumeError("--resume: run %s ran with other settings (%s); resume it with the same ones, or run without --resume"
+                            % (progress.get("run_id"), ", ".join("%s %s, now %s" % (k, json.dumps(before.get(k)), json.dumps(now.get(k))) for k in differs)))
+    return progress
+
+
+class Progress:
+    """The run's progress.json: which stages finished (and their manifest entries), saved after each change."""
+
+    def __init__(self, out: Path, data: dict, resumed: bool):
+        self.out = out
+        self.data = data
+        self.resumed = resumed
+
+    def done(self, name: str) -> Optional[dict]:
+        """The record of a stage this run finished before it was interrupted; None on a fresh run."""
+        stage = self.data["stages"].get(name)
+        return stage if self.resumed and stage and stage.get("status") == "done" else None
+
+    def started(self, name: str) -> bool:
+        """True when an interrupted run started this stage and did not finish it, or it stopped partial (the budget, a
+        plan limit): the stage resumes its own work."""
+        stage = self.data["stages"].get(name)
+        return self.resumed and bool(stage) and stage.get("status") in ("started", "partial")
+
+    def mark(self, name: str, status: str, **fields) -> None:
+        self.data["stages"][name] = dict(fields, status=status)
+        save_progress(self.out, self.data)
+        if status in ("done", "partial"):
+            crash_point("stage_done")
+
+    def finish(self) -> None:
+        """The run ended: done, or stopped when a stage stopped partial (a resume continues it)."""
+        partial = any(s.get("status") == "partial" for s in self.data["stages"].values())
+        self.data["status"] = "stopped" if partial else "done"
+        save_progress(self.out, self.data)
+
+
+_CRASH_AT = dict(p.split(":", 1) for p in os.environ.get("TNIL_CRASH_AT", "").replace(" ", "").split(",") if ":" in p)
+_CRASH_SEEN = Counter()  # type: Counter
+
+
+def crash_point(event: str) -> None:
+    """The durability tests' crash injection (TNIL_CRASH_AT=<event>:<n>, as in arch-agent's src/crash.ts): the n-th
+    time the pipeline reaches ``event``, its whole process group dies with SIGKILL. Unset, it does nothing."""
+    if event not in _CRASH_AT:
+        return
+    _CRASH_SEEN[event] += 1
+    if str(_CRASH_SEEN[event]) == _CRASH_AT[event]:
+        os.killpg(os.getpgid(0), signal.SIGKILL)
 
 
 ROLES = ("reviewer", "orchestrator", "mapper", "reducer", "assigner", "finder", "synthesizer")
@@ -386,24 +524,59 @@ def analyse(args) -> int:
     target = describe_target(root, args.name)
     slug = slug_of(root, args.name)
     out = Path(args.out or APP / "out" / slug).resolve()
-    prepare_output(out)
+    if args.resume:
+        data = resume_progress(out, args, root, target.commit)
+        data.setdefault("resumed", []).append(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        for name in ("profile", "logs"):
+            (out / name).mkdir(exist_ok=True)
+        done = sorted(k for k, v in data["stages"].items() if v.get("status") == "done")
+        log("resuming run %s (finished before the interruption: %s)" % (data["run_id"], ", ".join(done) or "nothing"))
+    else:
+        prepare_output(out)
+        data = {"run_id": "run-" + time.strftime("%Y-%m-%dT%H-%M-%SZ", time.gmtime()), "commit": target.commit,
+                "fingerprint": fingerprint(args, root), "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "stages": {}, "resumed": []}
+        log("run %s" % data["run_id"])
+    data.update(status="running", pid=os.getpid())
+    # The stages' crash injection (TNIL_CRASH_AT) kills the pipeline's whole process group, as a power cut would.
+    os.environ["PIPELINE_PGID"] = str(os.getpgid(0))
+    # The run's id for the LLM stages (Claude session titles name it).
+    os.environ["TNIL_RUN_ID"] = data["run_id"]
+    progress = Progress(out, data, bool(args.resume))
+    save_progress(out, data)
     trace = Trace(out / "trace.jsonl" if args.trace else None, args.project)
     phoenix = None if args.no_phoenix else args.phoenix
     with trace.tracer.span("pipeline", "pipeline.run", target=slug, target_kind="repo", root=True,
                            args={"repo": str(root), "commit": target.commit, "lint": lint_mode, "review": bool(args.review),
                                  "reference": bool(args.reference), "scope": args.scope,
                                  "budget_usd": args.budget_usd if args.review else None}) as span:
-        code = run_stages(args, root, target, slug, out, lint_mode, trace, phoenix)
+        code = run_stages(args, root, target, slug, out, lint_mode, trace, phoenix, progress)
         span.result = {"exit_code": code}
+    if code == 0:
+        progress.finish()
     trace.tracer.close()
     if args.trace:
         finish_trace(trace, out, phoenix)
     return code
 
 
-def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, trace: Trace, phoenix: Optional[str]) -> int:
+def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, trace: Trace, phoenix: Optional[str],
+               progress: Optional[Progress] = None) -> int:
+    if progress is None:
+        progress = Progress(out, {"stages": {}}, False)
     directory = config_dir(root, args.config, args.no_config)
     config = configuration(slug, directory=directory)
+    # A resume must read the configuration files the interrupted run read.
+    config_hashes = {k: sha256(v) for k, v in config.items() if v}
+    settings = settings_hash(directory)
+    if settings:
+        config_hashes["config"] = settings
+    if progress.resumed and progress.data.get("config_sha256") not in (None, config_hashes):
+        changed = sorted(k for k in set(config_hashes) | set(progress.data["config_sha256"])
+                         if config_hashes.get(k) != progress.data["config_sha256"].get(k))
+        raise ResumeError("--resume: the configuration changed since run %s (%s); run without --resume"
+                            % (progress.data.get("run_id"), ", ".join(changed)))
+    progress.data["config_sha256"] = config_hashes
     # Files the tools find in the .tnil directory themselves; the others are passed as flags, as before.
     in_dir = {key for key, path in config.items() if path and directory and path.parent == directory}
     # The tools look up the directory as the pipeline did; only an explicit choice is passed on, so that their
@@ -459,7 +632,10 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
 
     # 2. Linters: run them, read an existing findings.json (--lint-findings) or leave them out (--no-lint).
     findings_file = None  # type: Optional[Path]
-    if lint_mode == "scan":
+    if lint_mode == "scan" and progress.done("lint") and (out / "lint" / "findings.json").is_file():
+        log("[%d/%d] linting: finished before the interruption, kept" % (next(step), steps))
+        findings_file = out / "lint" / "findings.json"
+    elif lint_mode == "scan":
         log("[%d/%d] linting" % (next(step), steps))
         lint_log = out / "logs" / "lint.log"
         with trace.stage("lint-aggregator", "lint-aggregator", {"backends": backends, "rulesets": "baseline,repo"}) as span:
@@ -471,6 +647,7 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
         findings_file = out / "lint" / "findings.json"
         if not findings_file.is_file() or code not in (0, 1):
             raise PipelineError("the lint aggregator failed (%s):\n%s" % (lint_log, tail(lint_log)))
+        progress.mark("lint", "done")
     elif lint_mode == "file":
         findings_file = Path(args.lint_findings).resolve()
         if not findings_file.is_file():
@@ -496,7 +673,9 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
         findings = {"source_files": dict(languages), "runs": [], "findings": []}
 
     # 3. Dependency graph and viewer.
-    log("[%d/%d] building the dependency graph" % (next(step), steps))
+    built = progress.done("depgraph")
+    keep_graph = bool(built) and built.get("viewer") == (not args.no_viewer) and (out / "graph" / "graph.json").is_file()
+    log("[%d/%d] building the dependency graph%s" % (next(step), steps, ": finished before the interruption, kept" if keep_graph else ""))
     command = (["npm", "run", "depgraph", "--", str(root), "--name", slug] + ignore_args + config_args
                + ["--out", str(out / "graph"), "--history-months", str(args.history_months)])
     if findings_file:
@@ -508,11 +687,16 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
             # Relative to depgraph, as in a manual run, so that graph.json holds no path of this machine.
             command += ["--" + key, config[key].relative_to(DEPGRAPH).as_posix()]
     graph_log = out / "logs" / "depgraph.log"
-    with trace.stage("depgraph", "depgraph", {"findings": bool(findings_file)}) as span:
-        failed_graph = run(command, DEPGRAPH, graph_log, trace.child_env(span), echo("depgraph"))
-        span.result = {"exit_code": failed_graph}
-    if failed_graph:
-        raise PipelineError("depgraph failed (%s):\n%s" % (graph_log, tail(graph_log)))
+    if not keep_graph:
+        # The rebuilt graph holds no agent findings until they are joined into it again.
+        progress.data["stages"].pop("join", None)
+        progress.mark("depgraph", "started")
+        with trace.stage("depgraph", "depgraph", {"findings": bool(findings_file)}) as span:
+            failed_graph = run(command, DEPGRAPH, graph_log, trace.child_env(span), echo("depgraph"))
+            span.result = {"exit_code": failed_graph}
+        if failed_graph:
+            raise PipelineError("depgraph failed (%s):\n%s" % (graph_log, tail(graph_log)))
+        progress.mark("depgraph", "done", viewer=not args.no_viewer)
     stages.append({"name": "depgraph", "status": "ok", "detail": ""})
 
     # 4. Rule checks (and with --review arch-agent's reviewers), then the viewer again with their findings.
@@ -523,6 +707,10 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
                      "`npm run arch-agent -- rules`, which calls an LLM).")
     elif not (AGENT / "node_modules").is_dir():
         agent_gap = "arch-agent is not installed (`npm ci` in apps/arch-agent): rule checks did not run."
+    elif progress.done("agent") and (out / "agent" / "findings.json").is_file():
+        log("[%d/%d] %s: finished before the interruption, kept" % (next(step), steps, "the review" if args.review else "the rule checks"))
+        agent_findings = out / "agent" / "findings.json"
+        stages.append(progress.done("agent")["entry"])
     else:
         log("[%d/%d] %s" % (next(step), steps, "reviewing with arch-agent (%s, budget $%s)" % (role_models(args)["reviewer"], args.budget_usd)
                             if args.review else "checking the architecture rules"))
@@ -536,8 +724,18 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
             command_agent += agent_llm_args(args)
             if args.trace and phoenix:
                 command_agent += ["--phoenix", phoenix]
+            # An interrupted review continues from its journal: finished units and the spend so far are kept.
+            if progress.started("agent"):
+                command_agent += ["--resume"]
+                log("arch-agent: resuming the interrupted review")
         else:
             command_agent += ["--no-review"]
+        # What was built from the review's findings is out of date once it runs again: the swarm resumes (it ranks
+        # them again if they changed) and the graph joins them again.
+        progress.data["stages"].pop("join", None)
+        if "reference" in progress.data["stages"]:
+            progress.data["stages"]["reference"] = {"status": "started"}
+        progress.mark("agent", "started")
         agent_findings = out / "agent" / "findings.json"
         with trace.stage("arch-agent", "arch-agent", {"review": bool(args.review), "scope": args.scope,
                                                      "budget_usd": args.budget_usd if args.review else None}) as span:
@@ -550,9 +748,17 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
         count = len(json.loads(agent_findings.read_text(encoding="utf-8")))
         stages.append({"name": "agent", "status": status, "detail": "%d findings, part %s, model %s" % (count, args.scope, role_models(args)["reviewer"])
                        if args.review else "%d rule-check findings, no review" % count})
+        # A review the budget or a plan limit stopped stays resumable: --resume continues its units.
+        progress.mark("agent", "done" if status == "ok" else "partial", entry=stages[-1])
 
     # 5. The arch-reference-agent swarm: a reference architecture and one ranked list with arch-agent's findings.
-    if args.reference:
+    if args.reference and progress.done("reference"):
+        log("[%d/%d] the reference architecture: finished before the interruption, kept" % (next(step), steps))
+        done = progress.done("reference")
+        stages.append(done["entry"])
+        if done.get("findings"):
+            agent_findings = out / done["findings"]
+    elif args.reference:
         swarm_models = models_text(role_models(args), ROLES[1:])
         log("[%d/%d] designing the reference architecture with arch-reference-agent (%s, budget $%s)"
             % (next(step), steps, swarm_models, args.budget_usd))
@@ -562,6 +768,12 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
                              "--out", str(out / "reference")]
         if args.trace and phoenix:
             command_reference += ["--phoenix", phoenix]
+        # An interrupted swarm continues from its journal: finished phases, mappers and jobs are kept.
+        if progress.started("reference"):
+            command_reference += ["--resume"]
+            log("arch-reference-agent: resuming the interrupted swarm")
+        progress.data["stages"].pop("join", None)
+        progress.mark("reference", "started")
         with trace.stage("arch-reference", "arch-reference", {"scope": args.scope, "budget_usd": args.budget_usd}) as span:
             code = run(command_reference, REFERENCE, reference_log, trace.child_env(span), "arch-reference",
                        None if args.verbose else NOTICE)
@@ -578,14 +790,17 @@ def run_stages(args, root: Path, target, slug: str, out: Path, lint_mode: str, t
             by = Counter(f.get("source", "arch-agent") for f in ranked)
             stages.append({"name": "reference", "status": "ok", "detail": "%d ranked (%d both, %d arch-agent, %d reference), %s"
                            % (len(ranked), by["both"], by["arch-agent"], by["reference"], swarm_models)})
+        progress.mark("reference", "done" if stages[-1]["status"] == "ok" else "partial", entry=stages[-1],
+                      findings=str(agent_findings.relative_to(out)) if stages[-1]["status"] == "ok" else None)
 
-    if agent_findings:
+    if agent_findings and not progress.done("join"):
         with trace.stage("depgraph-join", "depgraph", {"agent_findings": str(agent_findings.relative_to(out))}) as span:
             failed_graph = run(command + ["--agent-findings", str(agent_findings)], DEPGRAPH, graph_log, trace.child_env(span),
                                echo("depgraph"))
             span.result = {"exit_code": failed_graph}
         if failed_graph:
             raise PipelineError("depgraph failed (%s):\n%s" % (graph_log, tail(graph_log)))
+        progress.mark("join", "done")
 
     # 6. Coverage and manifest.
     graph = json.loads((out / "graph" / "graph.json").read_text(encoding="utf-8"))
@@ -665,6 +880,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--phoenix", default="http://localhost:6006", help="--trace: Phoenix collector (default http://localhost:6006)")
     parser.add_argument("--no-phoenix", action="store_true", help="--trace: no Phoenix export")
     parser.add_argument("--project", default="hackatum26-pipeline", help="--trace: Phoenix project (default hackatum26-pipeline)")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue the interrupted run in --out: stages it finished are kept, an LLM stage it was in resumes from "
+                        "its journal (finished units kept, its spend so far counted against --budget-usd); needs the same commit, "
+                        "arguments and configuration files")
     parser.add_argument("--verbose", action="store_true", help="also print every stage's output to stderr, as [stage] line "
                         "(without it only the warnings and stop reasons of the LLM stages)")
     args = parser.parse_args(argv)
@@ -678,6 +897,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--max-parallel-subagents must be 1 or more")
     try:
         return analyse(args)
+    except ResumeError as exc:
+        log("error: %s" % exc)
+        return 2
     except (PipelineError, ignore_file.IgnoreError) as exc:
         log("error: %s" % exc)
         return 1

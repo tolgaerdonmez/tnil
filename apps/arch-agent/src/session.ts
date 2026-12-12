@@ -1,38 +1,76 @@
 /**
- * Creates the agent sessions of every LLM stage, with the app's tools and tracing.
+ * Creates the agent sessions of every LLM stage, with the app's tools and tracing, on a durable harness
+ * (src/harness/types.ts):
+ * - pi-durable (src/harness/pi-durable.ts) for every pi provider, by default `openrouter-env/openai/gpt-6-luna`
+ *   (src/providers.ts): conversations, model turns and tool calls are committed to the stage's SQLite store
+ *   (<out>/sessions.sqlite) before anything is shown, so a crashed or interrupted stage continues mid-session.
+ *   pi comes from this package's own dependencies (@earendil-works/pi-durable, pi-ai), never from a pi installation.
+ * - the Claude Agent SDK (src/harness/claude.ts) for `claude-code/<model>`, with the Claude Code login of this machine
+ *   and a persisted session per key, resumed after an interruption.
  *
- * Two backends behind one interface (sessionId, prompt, subscribe, dispose):
- * - pi (SDK, no TUI) for every pi provider, by default `openrouter-env/openai/gpt-6-luna` (src/providers.ts). Sessions keep
- *   everything in memory; pi's agent directory is the app-private .pi-agent/ so the user's global pi packages,
- *   extensions and settings stay out.
- * - the Claude Agent SDK for `claude-code/<model>` (src/backends/claude.ts), with the Claude Code login of this machine.
+ * Every session has a stable key (`review:<unit>`, `map:mapper:<group>`, ...): the same key on a resume reopens the
+ * same durable session, and tnil's journal (src/journal.ts) maps it to the harness's own session id.
  */
-import { mkdirSync } from 'node:fs';
-import { homedir } from 'node:os';
-import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
+import { createModels, createProvider, envApiKeyAuth, type MutableModels } from '@earendil-works/pi-ai';
+import { builtinProviders } from '@earendil-works/pi-ai/providers/all';
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
 import archAgentExtension from './extension.ts';
-import tracingExtension from './tracing-extension.ts';
-import extraProviders from './providers.ts';
 import { installInFlightRetry } from './openrouter.ts';
-import { CLAUDE_PROVIDER, claudeModel, newClaudeSession } from './backends/claude.ts';
-import { APP } from './app.ts';
-// Jev-guided verbatim compaction (fast-jev-compaction-pi, pinned): when pi compacts, Jev decides which old tool calls and
-// results to drop or truncate; everything kept stays verbatim. Needs TYPESAFE_API_KEY; when Jev declines or fails, pi's
-// built-in summary runs on the session's own model. Settings: .pi/fast-jev-compaction.json.
-import fastJevCompaction from 'fast-jev-compaction-pi';
+import { CLAUDE_PRICES, OPENROUTER_MAX_TOKENS, OPENROUTER_MODELS } from './providers.ts';
+import { CLAUDE_PROVIDER, claudeModel } from './backends/claude.ts';
 import { getRun } from './run-state.ts';
+import { scopeOf } from './harness/common.ts';
+import type { Harness, HarnessSession } from './harness/types.ts';
+import { APP } from './app.ts';
 
 export { APP };
-const AGENT_DIR = path.join(APP, '.pi-agent');
-const USER_AGENT_DIR = path.join(homedir(), '.pi', 'agent');
-
-/** Environment variable pi reads a provider's API key from, for providers whose name does not give it. */
-const PROVIDER_ENV: Record<string, string> = { 'openrouter-env': 'OPENROUTER_API_KEY', 'opencode-go': 'OPENCODE_API_KEY', opencode: 'OPENCODE_API_KEY', google: 'GEMINI_API_KEY', 'anthropic-env': process.env.ANTHROPIC_AUTH_TOKEN ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY' };
 
 /** The default model of every LLM stage. */
 export const DEFAULT_MODEL = 'openrouter-env/openai/gpt-6-luna';
+
+const EFFORT = { off: 'none', minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+const chat = (provider: string, baseUrl: string, api: string, id: string, name: string, cost: { input: number; output: number; cacheRead: number; cacheWrite: number }, contextWindow: number, maxTokens: number, extra: Record<string, unknown> = {}) => ({
+    type: 'chat', provider, baseUrl, api, id, name, reasoning: true, input: ['text', 'image'], cost, contextWindow, maxTokens, ...extra,
+});
+
+let catalog: MutableModels | undefined;
+
+/**
+ * The model catalog of this process: pi-ai's built-in providers (each reads its API key from the environment, e.g.
+ * GEMINI_API_KEY), and tnil's own `openrouter-env` (OPENROUTER_API_KEY, tnil's prices, OpenRouter's in-flight 402
+ * retried) and `anthropic-env` (ANTHROPIC_BASE_URL with ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY). Keys are read at
+ * request time and never written.
+ */
+export function piModels(): MutableModels {
+    if (catalog) return catalog;
+    const m = createModels();
+    for (const p of builtinProviders()) m.setProvider(p);
+    const or = 'https://openrouter.ai/api/v1';
+    m.setProvider(createProvider({
+        id: 'openrouter-env', name: 'OpenRouter', baseUrl: or,
+        auth: { apiKey: envApiKeyAuth('OpenRouter API key', ['OPENROUTER_API_KEY']) },
+        models: Object.entries(OPENROUTER_MODELS).map(([id, x]) => chat('openrouter-env', or, 'openai-completions', id, x.name,
+            { input: x.input, output: x.output, cacheRead: x.cacheRead, cacheWrite: 0 }, 1000000, OPENROUTER_MAX_TOKENS, { thinkingLevelMap: EFFORT })) as any,
+        api: openAICompletionsApi(),
+    }) as any);
+    const base = process.env.ANTHROPIC_BASE_URL?.replace(/\/+$/, '');
+    if (base) {
+        const price = (p: { input: number; output: number; cacheRead: number; cacheWrite: number }) => p;
+        m.setProvider(createProvider({
+            id: 'anthropic-env', name: `Anthropic-compatible endpoint (${base})`, baseUrl: base,
+            auth: { apiKey: envApiKeyAuth('Anthropic-compatible endpoint key', ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']) },
+            models: [
+                chat('anthropic-env', base, 'anthropic-messages', 'claude-haiku-5-5', 'Claude Haiku 5.5', price(CLAUDE_PRICES.haiku), 200000, 64000),
+                chat('anthropic-env', base, 'anthropic-messages', 'claude-sonnet-5-5', 'Claude Sonnet 5.5', price(CLAUDE_PRICES.sonnet), 200000, 64000),
+                chat('anthropic-env', base, 'anthropic-messages', 'claude-opus-5-5', 'Claude Opus 5.5', price(CLAUDE_PRICES.opus), 200000, 64000),
+            ] as any,
+            api: anthropicMessagesApi(),
+        }) as any);
+    }
+    catalog = m;
+    return m;
+}
 
 /**
  * The runtime and model of a model id `<provider>/<id>`. `claude-code/<model>` needs no pi runtime (null): its sessions
@@ -41,23 +79,11 @@ export const DEFAULT_MODEL = 'openrouter-env/openai/gpt-6-luna';
 export async function modelRuntime(modelId: string): Promise<{ runtime: any; model: any }> {
     const [provider, ...rest] = modelId.split('/');
     if (provider === CLAUDE_PROVIDER) return { runtime: null, model: claudeModel(rest.join('/')) };
-    mkdirSync(AGENT_DIR, { recursive: true });
-    process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
-    const envVar = PROVIDER_ENV[provider] ?? `${provider.toUpperCase().replace(/-/g, '_')}_API_KEY`;
     if (provider === 'openrouter-env') {
         if (!process.env.OPENROUTER_API_KEY) throw new Error(`${modelId} needs OPENROUTER_API_KEY in the environment`);
         installInFlightRetry();
-    } else if (!process.env[envVar]) {
-        // A key the user stored with pi for this provider: kept in this process's environment only, never written.
-        try {
-            const key = execFileSync('pi', ['auth', 'print-api-key', '--provider', provider], {
-                env: { ...process.env, PI_CODING_AGENT_DIR: USER_AGENT_DIR }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-            }).trim();
-            if (key) process.env[envVar] = key;
-        } catch { /* pi reports the missing key itself */ }
     }
-    const runtime = await ModelRuntime.create({ authPath: path.join(USER_AGENT_DIR, 'auth.json'), modelsPath: null });
-    extraProviders(runtime);
+    const runtime = piModels();
     const model = runtime.getModel(provider, rest.join('/'));
     if (!model) throw new Error(`model ${modelId} not found in pi's catalog`);
     return { runtime, model };
@@ -66,69 +92,67 @@ export async function modelRuntime(modelId: string): Promise<{ runtime: any; mod
 /** Compaction settings: compactAt > 0 compacts once the context passes that many tokens, keeping keepRecent tokens verbatim. */
 export interface CompactionOptions { compactAt: number; keepRecent: number }
 
-/** A session of either backend, as the callers use it. */
-export interface AgentSession {
-    sessionId: string;
-    prompt(text: string): Promise<void>;
-    subscribe(fn: (e: any) => void): unknown;
-    dispose(): void;
+/** A session of either harness, as the stages use it. */
+export type AgentSession = HarnessSession;
+
+const harnesses = new Map<string, Promise<Harness>>();
+
+/** The harness of this process for a model: pi-durable, or the Claude Agent SDK for claude-code models. */
+function harnessFor(model: any): Promise<Harness> {
+    const kind = model?.provider === CLAUDE_PROVIDER ? 'claude' : 'pi';
+    let h = harnesses.get(kind);
+    if (!h) {
+        const run = getRun();
+        const o = { dir: run.outDir, resume: !!run.resumed };
+        h = kind === 'claude'
+            ? import('./harness/claude.ts').then((m) => m.openClaudeHarness(o))
+            : import('./harness/pi-durable.ts').then((m) => m.openPiDurable({ ...o, models: piModels() }));
+        harnesses.set(kind, h);
+    }
+    return h;
+}
+
+/** Closes the harnesses this process opened (their stores stay on disk for a resume). */
+export async function closeHarnesses(): Promise<void> {
+    const hs = [...harnesses.values()];
+    harnesses.clear();
+    for (const h of hs) { try { await (await h).close(); } catch { /* closing a failed harness */ } }
 }
 
 /**
- * extensions: the pi extensions that provide the session's tools (default: arch-agent's own); providers and tracing are
- * always loaded. compaction is pi's (a Claude session compacts on its own).
+ * Opens (or, on a resume, reopens) the session `key`. extensions: the pi extensions that provide the session's tools
+ * (default: arch-agent's own). state: what the stage needs to rebuild this session's state on a resume.
  */
-export async function newSession(opts: { runtime: any; model: any; thinking: string; systemPrompt: string; tools: string[]; compaction?: CompactionOptions; extensions?: any[] }): Promise<AgentSession> {
-    if (opts.model?.provider === CLAUDE_PROVIDER) {
-        return newClaudeSession({ modelId: opts.model.id, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: opts.tools, extensions: opts.extensions ?? [archAgentExtension] });
-    }
-    const settingsManager = SettingsManager.create(APP, AGENT_DIR, { projectTrusted: true });
-    const c = opts.compaction;
-    const on = !!c && c.compactAt > 0 && c.compactAt < opts.model.contextWindow;
-    settingsManager.applyOverrides({ compaction: on ? { enabled: true, reserveTokens: opts.model.contextWindow - c!.compactAt, keepRecentTokens: c!.keepRecent } : { enabled: false } } as any);
-    const resourceLoader = new DefaultResourceLoader({
-        cwd: APP, agentDir: AGENT_DIR, settingsManager,
-        noContextFiles: true, noSkills: true, noPromptTemplates: true, noExtensions: true,
-        extensionFactories: [extraProviders, ...(opts.extensions ?? [archAgentExtension]), tracingExtension, ...(on ? [fastJevCompaction as any] : [])],
-        systemPrompt: opts.systemPrompt,
-    });
-    await resourceLoader.reload({ resolveProjectTrust: async () => true });
-    const errors = resourceLoader.getExtensions().errors;
-    if (errors.length) console.error('extension errors:', errors);
-    const { session } = await createAgentSession({
-        cwd: APP, agentDir: AGENT_DIR, model: opts.model, thinkingLevel: opts.thinking as any, modelRuntime: opts.runtime,
-        resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(APP), tools: opts.tools,
-    });
-    await (session as any).bindExtensions?.({});
-    // createAgentSession reloads settings from disk, so the compaction settings are applied to the session's own manager.
-    const sm = (session as any).settingsManager ?? settingsManager;
-    sm.applyOverrides({ compaction: on ? { enabled: true, reserveTokens: opts.model.contextWindow - c!.compactAt, keepRecentTokens: c!.keepRecent } : { enabled: false } });
-    const got = sm.getCompactionSettings(opts.model);
-    if (got.enabled !== on || (on && got.reserveTokens !== opts.model.contextWindow - c!.compactAt)) throw new Error(`compaction settings did not apply: ${JSON.stringify(got)}`);
-    if (on) session.subscribe((e: any) => { if (e.type === 'compaction_end') recordCompaction(session.sessionId, e); });
-    return session as unknown as AgentSession;
+export async function newSession(opts: { key: string; state?: Record<string, unknown>; runtime: any; model: any; thinking: string; systemPrompt: string; tools: string[]; compaction?: CompactionOptions; extensions?: any[] }): Promise<AgentSession> {
+    const h = await harnessFor(opts.model);
+    return journaledPrompts(await h.session({ key: opts.key, state: opts.state, model: opts.model, runtime: opts.runtime, thinking: opts.thinking, systemPrompt: opts.systemPrompt, tools: opts.tools, extensions: opts.extensions ?? [archAgentExtension], compaction: opts.compaction }));
 }
 
-/** Jev's catalogue price per 1M input tokens (jev-axi config, 2026-11-28); output is free. */
-const JEV_INPUT_PER_M = 0.042;
-
-/** Records one compaction: which engine ran, the context before and after, and its cost (Jev or the built-in summary). */
-function recordCompaction(sessionId: string, e: any) {
+/**
+ * Journals every prompt before the harness gets it. A reopened session first gets its earlier prompts again, in order (the
+ * harness answers a finished one at once and continues an interrupted one), so a stage whose restored state no longer
+ * calls for a follow-up still waits for the one the interruption cut off.
+ */
+function journaledPrompts(s: HarnessSession): HarnessSession {
     const run = getRun();
-    const r = e.result ?? {};
-    const jev = r.details?.fastJev;
-    const agent = run.sessions.get(sessionId)?.agent ?? 'unknown';
-    const u = r.usage ?? {};
-    const entry = {
-        sessionId, agent, reason: e.reason, aborted: !!e.aborted, engine: jev ? 'jev' : e.aborted || !r.summary ? 'none' : 'builtin-summary',
-        tokensBefore: r.tokensBefore ?? null, estimatedTokensAfter: r.estimatedTokensAfter ?? null,
-        stats: jev?.stats ?? null, usage: { input: u.input ?? 0, output: u.output ?? 0 }, at: new Date().toISOString(),
+    const scope = scopeOf(run);
+    const key = s.sessionId;
+    const earlier = run.journal?.records(scope, 'ask').filter((r) => r.key === key) ?? [];
+    const repeated = new Set<string>();
+    let n = 0;
+    return {
+        sessionId: key,
+        subscribe: (fn) => s.subscribe(fn),
+        dispose: () => s.dispose(),
+        async prompt(text: string, id?: string) {
+            const pid = id ?? String(++n);
+            for (const r of earlier.splice(0)) {
+                repeated.add(r.id);
+                await s.prompt(r.text, r.id);
+            }
+            if (repeated.has(pid)) return;
+            run.journal?.append({ t: 'ask', scope, key, id: pid, text });
+            await s.prompt(text, pid);
+        },
     };
-    run.compactions.push(entry);
-    if (u.input || u.output) {
-        const cost = jev ? ((u.input ?? 0) * JEV_INPUT_PER_M) / 1e6 : (u.cost?.total ?? 0);
-        run.llmCalls.push({ sessionId, agent: `${agent} (compaction)`, model: jev ? 'typesafe/jev-latest' : 'compaction-summary', input: u.input ?? 0, output: u.output ?? 0,
-            cacheRead: u.cacheRead ?? 0, cacheWrite: u.cacheWrite ?? 0, reasoning: 0, totalTokens: u.totalTokens ?? (u.input ?? 0) + (u.output ?? 0), cost, ms: 0, at: entry.at });
-    }
-    console.log(`  [${agent}] compaction (${entry.engine}): ${entry.tokensBefore} -> ~${entry.estimatedTokensAfter} tokens${jev ? `, ${jev.stats?.kept ?? 0} kept, ${jev.stats?.resultsDropped ?? 0} results truncated, ${jev.stats?.callsDropped ?? 0} calls dropped` : ''}`);
 }

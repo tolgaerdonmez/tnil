@@ -1,0 +1,188 @@
+{
+  "verdicts": [],
+  "findings": [
+    {
+      "id": "R-28f749e9",
+      "kind": "leaky_boundary",
+      "title": "Public Next::call_raw bypasses the single-use waterfall token guard",
+      "origin": "agent-discovered",
+      "unit": "cylinder-plugin-sdk"
+    },
+    {
+      "id": "R-c474f369",
+      "kind": "contract_mismatch",
+      "title": "Schema's method table is a hand-written second copy of the protocol method contract",
+      "origin": "agent-discovered",
+      "unit": "cylinder-plugin-sdk"
+    }
+  ],
+  "tools": [
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/lib.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/host.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/bridge.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/conn.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/Cargo.toml"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/conn.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/tree.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-host",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-host/src/interpreter.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/lib.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/serve.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/rpc.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/protocol.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "record_finding",
+      "args": {
+        "kind": "leaky_boundary",
+        "title": "Public Next::call_raw bypasses the single-use waterfall token guard",
+        "explanation": "Next::call enforces that a waterfall token is used at most once via the AtomicBool swap. Next::call_raw is `pub` and skips that guard entirely; its doc says it exists so tests can check the host refuses a spent token. A production plugin can therefore call the host with a spent token on purpose, and the SDK's public surface advertises a protocol-violating path. The test-only seam sits in the shipped API instead of behind cfg(test) or a test-support feature.",
+        "suggested_fix": "Gate call_raw behind #[cfg(test)] or a dedicated test-support feature, or make it pub(crate) and test it from inside the crate. Keep Next::call as the only public way to invoke the rest of the chain.",
+        "confidence": 0.35,
+        "locations": [
+          {
+            "path": "crates/cylinder-plugin-sdk/src/serve.rs",
+            "start_line": 181,
+            "end_line": 194
+          }
+        ],
+        "modules": [
+          "cylinder-plugin-sdk"
+        ],
+        "evidence": [
+          "E13"
+        ],
+        "static_gap": "Needs reading: a lint can flag a pub fn whose doc says it is for tests, but only reading shows that the method is a deliberate guard bypass rather than an ordinary API."
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/protocol.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/codegen.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "read_file",
+      "args": {
+        "path": "crates/cylinder-plugin-sdk/src/schema.rs"
+      }
+    },
+    {
+      "session": "review:cylinder-plugin-sdk",
+      "name": "record_finding",
+      "args": {
+        "kind": "contract_mismatch",
+        "title": "Schema's method table is a hand-written second copy of the protocol method contract",
+        "explanation": "lib.rs says protocol.rs is \"the single source\" for the JSON Schema and the SDK constants. codegen.rs derives its method list from method::TO_PLUGIN and method::TO_HOST. schema.rs instead hand-lists each method with its direction and its params/result type names as string literals (for example \"ServiceCallParams\", \"any or null\"). Nothing ties those strings to the Rust types, and nothing checks that the table covers the method lists. Renaming a params struct or adding a method to protocol::method compiles cleanly, but the published schema keeps the old name or omits the method. The journal parameter types are also emitted in definitions with no matching method entry or method constant. All 15 methods are covered today, so the drift is latent, not current.",
+        "suggested_fix": "Derive the method table from method::TO_PLUGIN and method::TO_HOST as codegen.rs does, and carry the direction and type per method as a typed table in protocol.rs, using schemars type names rather than string literals. Add a test that fails when a method is missing from the schema.",
+        "confidence": 0.3,
+        "locations": [
+          {
+            "path": "crates/cylinder-plugin-sdk/src/schema.rs",
+            "start_line": 53,
+            "end_line": 69
+          },
+          {
+            "path": "crates/cylinder-plugin-sdk/src/codegen.rs",
+            "start_line": 17,
+            "end_line": 23
+          },
+          {
+            "path": "crates/cylinder-plugin-sdk/src/lib.rs",
+            "start_line": 3,
+            "end_line": 4
+          }
+        ],
+        "modules": [
+          "cylinder-plugin-sdk"
+        ],
+        "evidence": [
+          "E12",
+          "E18",
+          "E19"
+        ],
+        "static_gap": "Needs reading: a check would have to compare the string literals in the schema's methods json! against the types in the params fields and against protocol::method, which no lint or metric does."
+      }
+    }
+  ]
+}

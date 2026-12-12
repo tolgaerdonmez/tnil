@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -243,6 +244,81 @@ class LlmArgumentsTest(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(stderr.getvalue().splitlines(), ["[arch-agent] " + line for line in notices])
             self.assertEqual(logfile.read_text(encoding="utf-8").splitlines(), output)
+
+
+
+class ResumeTest(unittest.TestCase):
+    """--resume continues an interrupted run only: the same commit and arguments, a run that did not finish and is not running."""
+
+    def parse(self, argv):
+        captured = {}
+        real = analyze.analyse
+        analyze.analyse = lambda a: captured.setdefault("args", a) and 0
+        try:
+            analyze.main(argv)
+        finally:
+            analyze.analyse = real
+        return captured["args"]
+
+    def interrupted(self, out, args, root, commit="c0ffee"):
+        out.mkdir(parents=True)
+        (out / analyze.MARKER).write_text("")
+        analyze.save_progress(out, {"run_id": "run-1", "status": "running", "pid": 2 ** 22 + 7, "commit": commit,
+                                    "fingerprint": analyze.fingerprint(args, root), "stages": {"depgraph": {"status": "done"}}})
+
+    def test_the_interrupted_run_is_resumed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, out = Path(tmp), Path(tmp) / "out"
+            args = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5"])
+            self.interrupted(out, args, root)
+            again = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5", "--resume", "--verbose"])
+            progress = analyze.resume_progress(out, again, root, "c0ffee")
+            self.assertEqual(progress["run_id"], "run-1")
+            p = analyze.Progress(out, progress, True)
+            self.assertEqual(p.done("depgraph"), {"status": "done"})
+            self.assertIsNone(p.done("agent"))
+            p.mark("agent", "started")
+            self.assertTrue(p.started("agent"))
+            self.assertEqual(analyze.load_progress(out)["stages"]["agent"], {"status": "started"})
+            # A fresh run's Progress never skips a stage.
+            self.assertIsNone(analyze.Progress(out, progress, False).done("depgraph"))
+
+    def test_other_arguments_another_commit_or_a_finished_run_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, out = Path(tmp), Path(tmp) / "out"
+            args = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5"])
+            self.interrupted(out, args, root)
+            other = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5", "--scope", "client", "--resume"])
+            with self.assertRaisesRegex(analyze.ResumeError, r'other settings \(scope "server", now "client"\)'):
+                analyze.resume_progress(out, other, root, "c0ffee")
+            # A higher budget continues a stage the budget stopped.
+            raised = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.9", "--resume"])
+            self.assertEqual(analyze.resume_progress(out, raised, root, "c0ffee")["run_id"], "run-1")
+            same = self.parse([tmp, "--out", str(out), "--review", "--budget-usd", "0.5", "--resume"])
+            with self.assertRaisesRegex(analyze.ResumeError, r"analysed commit c0ffee, the checkout is at beef"):
+                analyze.resume_progress(out, same, root, "beef")
+            progress = analyze.load_progress(out)
+            progress["pid"] = os.getppid()
+            analyze.save_progress(out, progress)
+            with self.assertRaisesRegex(analyze.ResumeError, r"still running"):
+                analyze.resume_progress(out, same, root, "c0ffee")
+            progress.update(status="done")
+            analyze.save_progress(out, progress)
+            with self.assertRaisesRegex(analyze.ResumeError, r"finished; run without --resume"):
+                analyze.resume_progress(out, same, root, "c0ffee")
+            with self.assertRaisesRegex(analyze.ResumeError, r"no interrupted run"):
+                analyze.resume_progress(Path(tmp) / "nothing", same, root, "c0ffee")
+
+    def test_a_refused_resume_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+            subprocess.run(git + ["init", "-q"], check=True)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "c"], check=True)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = analyze.main([tmp, "--out", str(Path(tmp) / "out"), "--no-lint", "--resume"])
+            self.assertEqual(code, 2, stderr.getvalue())
+            self.assertIn("--resume: no interrupted run", stderr.getvalue())
 
 
 if __name__ == "__main__":

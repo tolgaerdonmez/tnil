@@ -1,8 +1,8 @@
 /**
  * Backend-neutral recording of agent sessions: OpenInference spans (Phoenix), the run's LLM calls with cost and the
- * budget, and the pipeline trace (pipeline-trace.ts). Both session backends feed it: pi sessions through the tracing
- * extension (tracing-extension.ts), Claude Agent SDK sessions through src/backends/claude.ts. So cost.json, the budget
- * stop, the Phoenix tree and the replay are the same whichever backend ran.
+ * budget, and the pipeline trace (pipeline-trace.ts). Both harnesses feed it: pi-durable sessions
+ * (src/harness/pi-durable.ts) and Claude Agent SDK sessions (src/harness/claude.ts). So cost.json, the budget stop, the
+ * Phoenix tree and the replay are the same whichever harness ran.
  *
  * Span tree:
  *   run (CHAIN, created by the CLI)
@@ -14,7 +14,7 @@
  * recently opened `subagent` tool span.
  */
 import { context, trace, SpanStatusCode, type Span } from '@opentelemetry/api';
-import { getRun, checkBudget, type RunState } from './run-state.ts';
+import { getRun, checkBudget, addLlmCall, type RunState } from './run-state.ts';
 import { emit, spanId, summarise, toolTarget } from './pipeline-trace.ts';
 
 const MAX = 6000;
@@ -158,17 +158,17 @@ export function createRecorder() {
         },
 
         /** A model request ended: its tokens and cost go into the run. Returns the budget stop reason once it is exceeded. */
-        llmEnd(id: string, m: AssistantMessage, extra: { costBasis?: string } = {}): string | undefined {
+        llmEnd(id: string, m: AssistantMessage, extra: { costBasis?: string; request?: boolean } = {}): string | undefined {
             const run = getRun();
             const s = S(id);
             const u = m.usage ?? {};
             const cost = u.cost?.total ?? 0;
             const ms = s.llmStart ? Date.now() - s.llmStart : 0;
-            run.llmCalls.push({
+            addLlmCall(run, {
                 sessionId: id, agent: label(run, id), model: `${m.provider ?? ''}/${m.model ?? ''}`,
                 input: u.input ?? 0, output: u.output ?? 0, cacheRead: u.cacheRead ?? 0, cacheWrite: u.cacheWrite ?? 0, reasoning: u.reasoning ?? 0,
                 totalTokens: u.totalTokens ?? 0, cost, ms, at: new Date().toISOString(), ...(extra.costBasis ? { costBasis: extra.costBasis } : {}),
-            });
+            }, !!extra.request);
             emit({
                 kind: s.llm ? 'end' : 'point', phase: phaseOf(run), action: 'llm.call', span_id: spanId(s.llm), parent_id: spanId(s.agent) ?? null, agent: label(run, id),
                 target: `${m.provider ?? ''}/${m.model ?? ''}`, target_kind: 'model', status: m.stopReason === 'error' ? 'error' : 'ok', duration_ms: ms,

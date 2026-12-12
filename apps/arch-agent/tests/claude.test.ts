@@ -11,7 +11,7 @@ import { PassThrough } from 'node:stream';
 import { after, beforeEach, test } from 'node:test';
 import { Type } from 'typebox';
 import { z } from 'zod';
-import { checkClaudeModel, claudeModel, newClaudeSession, setClaudeSdk, usageDelta } from '../src/backends/claude.ts';
+import { checkClaudeModel, claudeModel, setClaudeSdk, usageDelta } from '../src/backends/claude.ts';
 import { collectTools, zodShape } from '../src/backends/tool-bridge.ts';
 import { ANSWER_FILE, ASK_DIR_ENV, askOnTerminal, askThroughDir, DECLINED, QUESTION_FILE, readRateLimit, setUsageGate, UsageGate, writeJsonAtomic } from '../src/backends/usage-gate.ts';
 import { newSession, modelRuntime } from '../src/session.ts';
@@ -169,7 +169,7 @@ test('a session: isolated options, tools through the bridge, hooks, cost from th
         async (_t, x) => { x.spend('claude-haiku-5-5', { in: 500, out: 50, cost: 0.001 }); },
     ], seen));
     const { model } = await modelRuntime('claude-code/claude-haiku-5-5');
-    const s = await newSession({ runtime: null, model, thinking: 'medium', systemPrompt: 'You review code.', tools: ['echo', 'shout', 'missing'], extensions: [testExtension] });
+    const s = await newSession({ key: 'session-1', runtime: null, model, thinking: 'medium', systemPrompt: 'You review code.', tools: ['echo', 'shout', 'missing'], extensions: [testExtension] });
     run.sessions.set(s.sessionId, { agent: 'reviewer:a' });
     s.subscribe((e: any) => events.push(e));
     await s.prompt('first');
@@ -183,7 +183,9 @@ test('a session: isolated options, tools through the bridge, hooks, cost from th
     assert.deepEqual(o.allowedTools, ['mcp__tnil__echo', 'mcp__tnil__shout']);
     assert.deepEqual(o.settingSources, []);
     assert.equal(o.strictMcpConfig, true);
-    assert.equal(o.persistSession, false);
+    // Persisted under a session id tnil chose, so an interrupted run can resume it.
+    assert.equal(o.persistSession, true);
+    assert.match(String(o.sessionId), /^[0-9a-f-]{36}$/);
     assert.equal(o.permissionMode, 'dontAsk');
     assert.equal(o.effort, 'medium');
     assert.equal(o.fallbackModel, undefined, 'no fallback model: a run never bills a model it did not name');
@@ -215,7 +217,7 @@ test('usage deltas: the increase per model of the cumulative totals', () => {
 test('the stage budget stops the run like a pi session', async () => {
     const run = newRun(0.001);
     setClaudeSdk(fakeSdk([async (_t, x) => x.spend('claude-haiku-5-5', { in: 10, cost: 0.002 })]));
-    const s = await newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: ['echo'], extensions: [testExtension] });
+    const s = await newSession({ key: 'session-2', runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: ['echo'], extensions: [testExtension] });
     await s.prompt('go');
     assert.match(run.budgetExceeded ?? '', /reached the cap of \$0.001/);
     await s.prompt('again');
@@ -236,7 +238,7 @@ async function request(x: Parameters<Turn>[1], id: string, o: { input: number; o
 }
 
 const open = (tools: string[] = [], extension: (pi: any) => void = testExtension) =>
-    newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools, extensions: [extension] });
+    newSession({ key: 'session-3', runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools, extensions: [extension] });
 
 test('each request counts when it ends; the result adds only what was not counted, whatever it calls the model', async () => {
     const run = newRun();
@@ -390,9 +392,9 @@ async function extraUsageRun(answer: boolean) {
     const slow: Turn = async (_t, x) => { for (let i = 0; i < 50 && !x.interrupted(); i++) await x.wait(5); x.spend('claude-haiku-5-5', { in: 10, cost: 0.0001 }); };
     const seenA = { prompts: [] as string[] }, seenB = { prompts: [] as string[] };
     setClaudeSdk(fakeSdk([async (_t, x) => { x.emit({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', isUsingOverage: true, rateLimitType: 'overage' } }); await asked; }, async () => {}], seenA));
-    const a = await newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: ['echo'], extensions: [testExtension] });
+    const a = await newSession({ key: 'session-4', runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: ['echo'], extensions: [testExtension] });
     setClaudeSdk(fakeSdk([slow, async () => {}], seenB));
-    const b = await newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: ['echo'], extensions: [testExtension] });
+    const b = await newSession({ key: 'session-5', runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: ['echo'], extensions: [testExtension] });
     await Promise.all([a.prompt('a1'), b.prompt('b1')]);
     a.dispose(); b.dispose();
     return { run, questions, seenA, seenB };
@@ -417,7 +419,7 @@ test('paid extra usage declined (or no one to ask): the run stops like a budget 
     // A new session after the answer does not start working.
     const seenC = { prompts: [] as string[] };
     setClaudeSdk(fakeSdk([], seenC));
-    const c = await newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: [], extensions: [testExtension] });
+    const c = await newSession({ key: 'session-6', runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: [], extensions: [testExtension] });
     await c.prompt('c1');
     c.dispose();
     assert.deepEqual(seenC.prompts, []);
@@ -426,7 +428,7 @@ test('paid extra usage declined (or no one to ask): the run stops like a budget 
 test('the plan limit reached with no extra usage stops the run without waiting for the reset', async () => {
     const run = newRun();
     setClaudeSdk(fakeSdk([async (_t, x) => { x.emit({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: 1800000000 } }); await x.wait(20); }]));
-    const s = await newSession({ runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: [], extensions: [testExtension] });
+    const s = await newSession({ key: 'session-7', runtime: null, model: claudeModel('claude-haiku-5-5'), thinking: 'low', systemPrompt: 's', tools: [], extensions: [testExtension] });
     await s.prompt('go');
     s.dispose();
     assert.match(run.budgetExceeded ?? '', /five_hour limit is reached; it resets at 2027-01-15/);

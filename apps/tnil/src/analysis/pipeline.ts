@@ -176,7 +176,13 @@ export function pipelineArgs(t: Pick<Resolved, 'root' | 'name' | 'workDir'>, o: 
         ...(llm?.maxParallelSubagents ? ['--max-parallel-subagents', String(llm.maxParallelSubagents)] : []),
         ...(llm?.reference ? [...ROLES.filter((r) => r !== 'reviewer').flatMap((r) => [`--${r}-model`, llm.models[r]]), '--reference'] : []),
         ...(o.verbose ? ['--verbose'] : []),
+        ...(o.resume ? ['--resume'] : []),
     ];
+}
+
+/** The pipeline's progress.json of a working directory (run id, status, finished stages), or null. */
+export function readProgress(workDir: string): { run_id?: string; status?: string; stages?: Record<string, { status?: string }> } | null {
+    try { return JSON.parse(readFileSync(path.join(workDir, 'pipeline', 'progress.json'), 'utf8')); } catch { return null; }
 }
 
 const readJson = <T>(file: string): T => JSON.parse(readFileSync(file, 'utf8')) as T;
@@ -326,6 +332,12 @@ export async function runAnalysis(o: AnalysisOptions): Promise<Analysis> {
     // Without --verbose only the pipeline's progress lines are shown, up to its summary; the gap list is in coverage.md.
     let summary = false;
     const env = claude ? { ...process.env, [ASK_DIR_ENV]: askDir } : process.env;
+    // A run that stops before it finishes (Ctrl-C, a crash, a stage the budget or a plan limit stopped) leaves its
+    // progress in the working directory; the pipeline checks a resume (the same commit, options and configuration).
+    const hint = (): void => {
+        const p = readProgress(t.workDir);
+        if (p?.run_id && p.status !== 'done') o.log(`tnil: run ${p.run_id} stopped before it finished; 'tnil check --resume' with the same options continues it (a higher --budget-usd is allowed), keeping the finished stages, reviewed units and sessions and counting the spend so far against the budget`);
+    };
     let r: Run;
     try {
         r = await runPipeline(pipelineArgs(t, o, llm), o, (l) => {
@@ -333,6 +345,9 @@ export async function runAnalysis(o: AnalysisOptions): Promise<Analysis> {
             if (l.startsWith('done. ')) summary = true;
             if (l.trim() && (!summary || l.startsWith('coverage: '))) o.log(`pipeline: ${l}`);
         }, env);
+    } catch (e) {
+        if (o.signal?.aborted) hint();
+        throw e;
     } finally {
         stopWatching();
     }
@@ -342,9 +357,12 @@ export async function runAnalysis(o: AnalysisOptions): Promise<Analysis> {
             o.log(`pipeline output (last ${r.tail.length} lines):`);
             for (const l of r.tail) o.log(`  ${l}`);
         }
+        if (r.code === 2 && r.error?.startsWith('error: --resume: ')) throw new TnilError(r.error.slice('error: '.length), 2);
+        hint();
         throw new TnilError(`the analysis pipeline failed (${r.signal ? `signal ${r.signal}` : `exit code ${r.code}`})${r.error ? `: ${r.error}` : ''}`, r.code === 2 ? 2 : 1);
     }
 
+    hint();
     const manifest = readJson<Manifest>(manifestFile);
     const stages: StageInfo[] = [];
     for (const s of manifest.stages) {

@@ -1,0 +1,28 @@
+error[E0277]: the trait bound `Bail: WireMode` is not satisfied
+  --> tests/ui/bail_bridge.rs:14:35
+   |
+14 |     let _ = Bridge::new().event::<Sync>();
+   |                                   ^^^^ the trait `WireMode` is not implemented for `Bail`
+   |
+help: the following other types implement trait `WireMode`
+  --> src/bridge.rs
+   |
+   | impl WireMode for mode::Emit {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Emit`
+...
+   | impl WireMode for mode::Parallel {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Parallel`
+...
+   | impl WireMode for mode::Serial {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Serial`
+...
+   | impl WireMode for mode::Waterfall {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Waterfall`
+note: required by a bound in `Bridge::event`
+  --> src/bridge.rs
+   |
+   |     pub fn event<E>(mut self) -> Self
+   |            ----- required by a bound in this associated function
+...
+   |         E::Mode: WireMode,
+   |                  ^^^^^^^^ required by this bound in `Bridge::event`

@@ -17,7 +17,7 @@
  * the repository's file selects claude-code, or names a model of a provider other than OpenRouter, tnil asks once per
  * repository and provider on the terminal (and remembers a yes), or, with no terminal, ignores those choices.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { TnilError } from '../contract.ts';
@@ -211,7 +211,6 @@ export function trust(root: string, provider: string, dir = userConfigDir()): vo
 }
 
 export const userConfigFile = (env: Record<string, string | undefined> = process.env): string => path.join(userConfigDir(env), 'config.yml');
-export const hasUserConfig = (env: Record<string, string | undefined> = process.env): boolean => existsSync(userConfigFile(env));
 
 /** One line that says how the LLM stages run, for the progress output. */
 export function describeLlm(s: LlmSettings): string {
