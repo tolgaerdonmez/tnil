@@ -150,14 +150,16 @@ test("your own budget wins; a repository budget above the default needs your con
     assert.equal(resolveLlm({ provider: 'claude-code' }, { provider: 'claude-code', budgetUsd: 11 }).budgetNeedsTrust, true);
 });
 
-const API = 'anthropic/claude-opus-5-5';
+const API = 'anthropic-env/claude-opus-5-5';
 
-test('only openrouter-env/ is openrouter; every other model is its own provider and reported as such', () => {
-    assert.deepEqual([LUNA, O, API, 'openrouter/openai/gpt-6-luna', 'anthropic-env/claude-haiku-5-5'].map(providerOf), ['openrouter', 'claude-code', 'anthropic', 'pi-openrouter', 'anthropic-env']);
+test('openrouter-env/ is openrouter, anthropic-env/ is anthropic; every other model is its own provider and reported as such', () => {
+    assert.deepEqual([LUNA, O, API, 'openrouter/openai/gpt-6-luna', 'anthropic/claude-haiku-5-5', 'google/gemini'].map(providerOf), ['openrouter', 'claude-code', 'anthropic', 'pi-openrouter', 'pi-anthropic', 'google']);
     const s = resolveLlm({ model: API });
     assert.equal(s.provider, 'anthropic');
-    assert.equal(s.budgetUsd, 1);
-    assert.match(describeLlm(s), /^anthropic \(anthropic\/claude-opus-5-5\)/);
+    assert.equal(s.budgetUsd, 10);
+    assert.equal(describeLlm(s), 'anthropic (anthropic-env/claude-opus-5-5), budget $10 per stage');
+    const other = resolveLlm({ model: 'google/gemini' });
+    assert.deepEqual([other.provider, other.budgetUsd], ['google', 1], "a provider without defaults takes openrouter's budget");
     const openrouter = resolveLlm({ provider: 'openrouter' }, { model: API, models: { reviewer: 'openrouter/x/y' } });
     assert.deepEqual(Object.values(openrouter.models), ROLES.map(() => LUNA));
     assert.equal(openrouter.needsTrust, false);
@@ -167,10 +169,10 @@ test('only openrouter-env/ is openrouter; every other model is its own provider 
 test("a model outside OpenRouter that only the repository's file names needs the user's confirmation", () => {
     assert.equal(resolveLlm({}, { model: API }).needsTrust, true);
     assert.equal(resolveLlm({}, { model: 'openrouter/openai/gpt-6-luna' }).needsTrust, true);
-    assert.equal(resolveLlm({}, { models: { reviewer: API } }, { model: 'anthropic/claude-haiku-5-5' }).needsTrust, false, 'your own config selects the provider');
-    assert.equal(resolveLlm({}, { model: API }, { models: { reviewer: 'anthropic/claude-haiku-5-5' } }).needsTrust, false, 'one role in your own config');
-    const flagged = resolveLlm({ roleModels: { reviewer: 'anthropic/claude-haiku-5-5' } }, { model: API });
-    assert.deepEqual([flagged.needsTrust, flagged.models.reviewer, flagged.models.mapper], [false, 'anthropic/claude-haiku-5-5', API], 'one role by flag');
+    assert.equal(resolveLlm({}, { models: { reviewer: API } }, { model: 'anthropic-env/claude-haiku-5-5' }).needsTrust, false, 'your own config selects the provider');
+    assert.equal(resolveLlm({}, { model: API }, { models: { reviewer: 'anthropic-env/claude-haiku-5-5' } }).needsTrust, false, 'one role in your own config');
+    const flagged = resolveLlm({ roleModels: { reviewer: 'anthropic-env/claude-haiku-5-5' } }, { model: API });
+    assert.deepEqual([flagged.needsTrust, flagged.models.reviewer, flagged.models.mapper], [false, 'anthropic-env/claude-haiku-5-5', API], 'one role by flag');
     assert.equal(resolveLlm({}, { model: API }, { model: 'google/gemini' }).needsTrust, true, 'you selected another provider');
     assert.equal(resolveLlm({}, { model: API }, { model: API }).needsTrust, false, 'your own config names it');
     assert.equal(resolveLlm({}, { model: API }, { models: { reviewer: API } }).needsTrust, false);
@@ -204,4 +206,18 @@ test('the progress line names the provider, the models in use and the budget', (
     assert.equal(describeLlm(resolveLlm({})), `openrouter (${LUNA}), budget $1 per stage`);
     assert.equal(describeLlm(resolveLlm({ provider: 'claude-code', reference: true, maxParallelSubagents: 4 })),
         'claude-code (reviewer claude-haiku-5-5, orchestrator claude-haiku-5-5, mapper claude-haiku-5-5, reducer claude-sonnet-5-5, assigner claude-haiku-5-5, finder claude-haiku-5-5, synthesizer claude-opus-5-5), budget $10 API-equivalent per stage, at most 4 sessions at once');
+});
+
+test('--ai-provider anthropic: pi on Anthropic\'s API, Haiku for the many sessions, Sonnet reducer, Opus synthesizer, $10 per stage', () => {
+    assert.deepEqual(PROVIDER_DEFAULTS.anthropic.models, Object.fromEntries(Object.entries(PROVIDER_DEFAULTS['claude-code'].models).map(([r, m]) => [r, m.replace(/^claude-code\//, 'anthropic-env/')])));
+    const s = resolveLlm({ provider: 'anthropic', reference: true });
+    assert.deepEqual([s.provider, s.budgetUsd, s.models.reviewer, s.models.reducer, s.models.synthesizer], ['anthropic', 10, 'anthropic-env/claude-haiku-5-5', 'anthropic-env/claude-sonnet-5-5', 'anthropic-env/claude-opus-5-5']);
+    assert.equal(describeLlm(s), 'anthropic (reviewer claude-haiku-5-5, orchestrator claude-haiku-5-5, mapper claude-haiku-5-5, reducer claude-sonnet-5-5, assigner claude-haiku-5-5, finder claude-haiku-5-5, synthesizer claude-opus-5-5), budget $10 per stage');
+    // One role on another Anthropic model; a claude-code or OpenRouter model is another provider.
+    assert.equal(resolveLlm({ provider: 'anthropic', roleModels: { synthesizer: 'anthropic-env/claude-sonnet-5-5' } }).models.synthesizer, 'anthropic-env/claude-sonnet-5-5');
+    assert.throws(() => resolveLlm({ provider: 'anthropic', roleModels: { synthesizer: 'claude-code/claude-opus-5-5' } }), /does not run on the anthropic provider/);
+    // A repository's file alone that selects it needs the user's yes; theirs or a flag does not.
+    assert.equal(resolveLlm({}, { provider: 'anthropic' }).needsTrust, true);
+    assert.equal(resolveLlm({}, { provider: 'anthropic' }, { provider: 'anthropic' }).needsTrust, false);
+    assert.deepEqual(withoutUnconfirmed({ provider: 'anthropic', model: API, budgetUsd: 20 }), {});
 });

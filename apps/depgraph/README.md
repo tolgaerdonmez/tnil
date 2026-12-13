@@ -166,7 +166,7 @@ agent:                    # read by arch-agent, see its README
 llm:                      # read by tnil: how it runs its LLM stages, see its README; its flags win
   enabled: true
   reference: true
-  provider: claude-code   # or openrouter (the default)
+  provider: claude-code   # or openrouter (the default), anthropic
   models:                 # reviewer, orchestrator, mapper, reducer, assigner, finder, synthesizer
     reviewer: claude-code/claude-haiku-5-5
     synthesizer: claude-code/claude-opus-5-5

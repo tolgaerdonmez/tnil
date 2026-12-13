@@ -221,6 +221,25 @@ test('the missing prerequisite of the LLM stages, in order: registry, key, insta
     if (m) assert.match(m.message, /arch-agent|Claude Agent SDK/);
 });
 
+test('the anthropic provider needs an API key in ANTHROPIC_API_KEY, never an OAuth token or pi\'s own anthropic provider', () => {
+    const t = { name: 'shop', configDir: null, config: { registry: '/r.yml' } };
+    const s = resolveLlm({ provider: 'anthropic' });
+    const missing = (st: typeof s, env: Record<string, string>) => llmMissing(t, st, env)?.message ?? '';
+    assert.match(missing(s, {}), /cannot run anthropic-env\/claude-haiku-5-5: ANTHROPIC_API_KEY is not set in the environment/);
+    // A Claude subscription's token is refused in either variable; ANTHROPIC_AUTH_TOKEN alone does not count for Anthropic's API.
+    assert.match(missing(s, { ANTHROPIC_API_KEY: 'sk-ant-oat01-test-only' }), /ANTHROPIC_API_KEY holds a Claude subscription OAuth token/);
+    assert.match(missing(s, { ANTHROPIC_AUTH_TOKEN: 'sk-ant-api03-test-only' }), /ANTHROPIC_API_KEY is not set/);
+    assert.doesNotMatch(missing(s, { ANTHROPIC_API_KEY: 'sk-ant-api03-test-only' }), /ANTHROPIC|OAuth/);
+    // Another endpoint (ANTHROPIC_BASE_URL) takes ANTHROPIC_AUTH_TOKEN too, but not an OAuth token.
+    const proxy = { ANTHROPIC_BASE_URL: 'https://llm-gateway.example/' };
+    assert.doesNotMatch(missing(s, { ...proxy, ANTHROPIC_AUTH_TOKEN: 'gateway-key' }), /ANTHROPIC|OAuth/);
+    assert.match(missing(s, { ...proxy, ANTHROPIC_AUTH_TOKEN: 'sk-ant-oat01-test-only' }), /ANTHROPIC_AUTH_TOKEN holds a Claude subscription OAuth token/);
+    // pi's own anthropic provider (anthropic/<model>) is never run, whatever the key.
+    const pi = resolveLlm({ model: 'anthropic/claude-haiku-5-5' });
+    assert.equal(pi.provider, 'pi-anthropic');
+    assert.match(missing(pi, { ANTHROPIC_API_KEY: 'sk-ant-api03-test-only' }), /leaves out pi's own anthropic provider.*use anthropic-env\/claude-haiku-5-5/);
+});
+
 test("a repository's .tnil that selects claude-code needs the user's yes once", { skip }, async () => {
     const clone = path.join(tmp, 'claude-repo');
     execFileSync('git', ['clone', '-q', repo, clone]);
@@ -266,10 +285,10 @@ test("a repository's .tnil that names a model outside OpenRouter needs the user'
     const clone = path.join(tmp, 'api-repo');
     execFileSync('git', ['clone', '-q', repo, clone]);
     mkdirSync(path.join(clone, '.tnil'), { recursive: true });
-    writeFileSync(path.join(clone, '.tnil', 'config.yml'), 'version: 1\nllm:\n  model: anthropic/claude-opus-5-5\n  budgetUsd: 500\n');
+    writeFileSync(path.join(clone, '.tnil', 'config.yml'), 'version: 1\nllm:\n  model: anthropic-env/claude-opus-5-5\n  budgetUsd: 500\n');
     const t = await resolveTarget({ directory: clone });
     // One role by flag selects the provider: no fallback, so no mismatch (the missing rule registry is the only error).
-    const own = { roleModels: { reviewer: 'anthropic/claude-haiku-5-5' } };
+    const own = { roleModels: { reviewer: 'anthropic-env/claude-haiku-5-5' } };
     await assert.rejects(llmSettings(t, options({ directory: clone, llm: own }), []), (e) => e instanceof TnilError && /rule registry/.test(e.message) && !/not confirmed/.test(e.message));
     // A run that asked for the stages and fails after falling back says that the confirmation is missing.
     await assert.rejects(llmSettings(t, options({ directory: clone, llm: { reference: true } }), []), (e) => e instanceof TnilError && e.exitCode === 2 && /selects anthropic, which was not confirmed/.test(e.message));
@@ -278,7 +297,7 @@ test("a repository's .tnil that names a model outside OpenRouter needs the user'
     assert.match(refused[0], /selects anthropic, which was not confirmed \(no terminal to ask on\), so the LLM stages use openrouter/);
     const asked: string[] = [];
     await llmSettings(t, options({ directory: clone, llm: {}, confirm: async (q) => { asked.push(q); return true; } }), []);
-    assert.match(asked[0], /selects the anthropic provider \(anthropic\/claude-opus-5-5\)/);
+    assert.match(asked[0], /selects the anthropic provider \(anthropic-env\/claude-opus-5-5\)/);
     assert.equal(isTrusted(t.root, 'anthropic'), true);
     assert.equal(isTrusted(t.root, 'claude-code'), false);
 });

@@ -24,21 +24,26 @@ import { TnilError } from '../contract.ts';
 
 export const ROLES = ['reviewer', 'orchestrator', 'mapper', 'reducer', 'assigner', 'finder', 'synthesizer'] as const;
 export type Role = typeof ROLES[number];
-export const PROVIDERS = ['openrouter', 'claude-code'] as const;
+export const PROVIDERS = ['openrouter', 'claude-code', 'anthropic'] as const;
 /** A provider tnil has defaults for, selectable by name; a model id may name any other. */
 export type Provider = typeof PROVIDERS[number];
 
 /** The default model of the openrouter provider (and of every role under it). */
 export const DEFAULT_MODEL = 'openrouter-env/openai/gpt-6-luna';
-const HAIKU = 'claude-code/claude-haiku-5-5', SONNET = 'claude-code/claude-sonnet-5-5', OPUS = 'claude-code/claude-opus-5-5';
+/** Haiku 5.5 for the many sessions, Sonnet 5.5 for the reducer, Opus 5.5 for the synthesizer, on one Claude provider. */
+const claudeRoles = (prefix: string): Record<Role, string> => {
+    const [haiku, sonnet, opus] = ['haiku', 'sonnet', 'opus'].map((m) => `${prefix}/claude-${m}-5-5`);
+    return { reviewer: haiku, orchestrator: haiku, mapper: haiku, reducer: sonnet, assigner: haiku, finder: haiku, synthesizer: opus };
+};
 
-/** Per provider: the model of each role and the budget of each LLM stage in US dollars (claude-code: an API-equivalent estimate). */
+/**
+ * Per provider: the model of each role and the budget of each LLM stage in US dollars (claude-code: an API-equivalent
+ * estimate; anthropic: billed to the API key's Claude Console organization).
+ */
 export const PROVIDER_DEFAULTS: Record<Provider, { models: Record<Role, string>; budgetUsd: number }> = {
     openrouter: { models: Object.fromEntries(ROLES.map((r) => [r, DEFAULT_MODEL])) as Record<Role, string>, budgetUsd: 1 },
-    'claude-code': {
-        models: { reviewer: HAIKU, orchestrator: HAIKU, mapper: HAIKU, reducer: SONNET, assigner: HAIKU, finder: HAIKU, synthesizer: OPUS },
-        budgetUsd: 10,
-    },
+    'claude-code': { models: claudeRoles('claude-code'), budgetUsd: 10 },
+    anthropic: { models: claudeRoles('anthropic-env'), budgetUsd: 10 },
 };
 
 /** The `llm:` section of a config file, as depgraph's config.ts validates it. */
@@ -79,13 +84,15 @@ export interface LlmSettings {
 }
 
 /**
- * The provider a model id belongs to: openrouter-env/... is openrouter, anything else the provider its id starts with
- * (claude-code runs on the Claude Agent SDK, the rest on pi). pi's own `openrouter`, with pi's stored key, is kept apart.
+ * The provider a model id belongs to: openrouter-env/... is openrouter, anthropic-env/... is anthropic (pi on Anthropic's
+ * API with ANTHROPIC_API_KEY), anything else the provider its id starts with (claude-code runs on the Claude Agent SDK,
+ * the rest on pi). pi's own `openrouter` and `anthropic` providers are kept apart as pi-openrouter and pi-anthropic.
  */
 export function providerOf(model: string): string {
     const prefix = model.split('/')[0];
     if (prefix === 'openrouter-env') return 'openrouter';
-    return prefix === 'openrouter' ? 'pi-openrouter' : prefix;
+    if (prefix === 'anthropic-env') return 'anthropic';
+    return prefix === 'openrouter' || prefix === 'anthropic' ? `pi-${prefix}` : prefix;
 }
 
 const selectedProvider = (c: LlmConfig): string | undefined => c.provider ?? (c.model ? providerOf(c.model) : undefined);
@@ -216,7 +223,7 @@ export const userConfigFile = (env: Record<string, string | undefined> = process
 export function describeLlm(s: LlmSettings): string {
     const roles = s.reference ? ROLES : (['reviewer'] as const);
     const distinct = [...new Set(roles.map((r) => s.models[r]))];
-    const models = distinct.length === 1 ? distinct[0] : roles.map((r) => `${r} ${s.models[r].replace(/^claude-code\//, '')}`).join(', ');
+    const models = distinct.length === 1 ? distinct[0] : roles.map((r) => `${r} ${s.models[r].replace(/^(claude-code|anthropic-env)\//, '')}`).join(', ');
     const budget = s.provider === 'claude-code' ? `$${s.budgetUsd} API-equivalent per stage` : `$${s.budgetUsd} per stage`;
     return `${s.provider} (${models}), budget ${budget}${s.maxParallelSubagents ? `, at most ${s.maxParallelSubagents} sessions at once` : ''}`;
 }

@@ -59,7 +59,7 @@ const USAGE = 'usage: npm run arch-reference -- <run|map|filter|reduce|assign|fi
     '  score --out <run dir> --truth <ground truth.json> --matches <judge matching.json>: dataset scores of reference.json\n' +
     '  --scope PART (server) --max-groups N (15) --reads N (20, scaled per group) --searches N (12) --concurrency N (15)\n' +
     '  --max-parallel-subagents N (no cap: at most N sessions at once, mappers and assigners alike)\n' +
-    '  --keep-min P (0.5) --jev-concurrency N (8) --model P/ID (openrouter-env/openai/gpt-6-luna; claude-code/<model> for the Claude Agent SDK)\n' +
+    '  --keep-min P (0.5) --jev-concurrency N (8) --model P/ID (openrouter-env/openai/gpt-6-luna; claude-code/<model> for the Claude Agent SDK; anthropic-env/<model> with ANTHROPIC_API_KEY)\n' +
     '  --orchestrator-model (default --map-model) --map-model --reduce-model --assign-model --findings-model --synthesis-model --compare-model\n' +
     '  --budget-usd N (1, for all phases of the run directory together) --no-orchestrator (dispatch the deterministic partition)\n' +
     '  --registry FILE (analysis/rules/<repo>.yml) --goldens DIR (analysis/goldens/<repo>) --phoenix URL\n' +

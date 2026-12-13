@@ -868,7 +868,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--reference", action="store_true",
                         help="run the arch-reference-agent swarm after the review; its ranked list feeds Fix first (needs --review)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="model of every LLM role without its own --<role>-model "
-                        "(default %s, needs OPENROUTER_API_KEY; claude-code/<model> runs on the Claude Agent SDK)" % DEFAULT_MODEL)
+                        "(default %s, needs OPENROUTER_API_KEY; claude-code/<model> runs on the Claude Agent SDK; "
+                        "anthropic-env/<model> on Anthropic's API with ANTHROPIC_API_KEY)" % DEFAULT_MODEL)
     for role in ROLES:
         parser.add_argument("--%s-model" % role, metavar="P/ID", help="model of the %s role (default --model)" % role)
     parser.add_argument("--budget-usd", type=float, default=1.0, metavar="N", help="budget of each LLM stage (default 1)")

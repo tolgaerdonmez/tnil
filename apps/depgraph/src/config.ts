@@ -38,7 +38,7 @@ export interface AgentConfig { scope?: string; candidates?: number; pairs?: numb
 /** The roles of tnil's LLM stages: arch-agent's reviewers, then the arch-reference-agent swarm. */
 export const LLM_ROLES = ['reviewer', 'orchestrator', 'mapper', 'reducer', 'assigner', 'finder', 'synthesizer'] as const;
 export type LlmRole = typeof LLM_ROLES[number];
-export const AI_PROVIDERS = ['openrouter', 'claude-code'] as const;
+export const AI_PROVIDERS = ['openrouter', 'claude-code', 'anthropic'] as const;
 export type AiProvider = typeof AI_PROVIDERS[number];
 /** How tnil runs its LLM stages (`llm:` of config.yml); tnil's flags win over it. */
 export interface LlmConfig {
@@ -538,8 +538,9 @@ ${Object.entries(a.drift).map(([key, v]) => `#   ${key}: ${v}`).join('\n')}
 #   candidates: 6
 
 # How tnil runs its LLM stages; tnil's flags win over these keys. Providers: ${AI_PROVIDERS.join(', ')}.
-# A repository that selects claude-code or a model outside OpenRouter here runs on the Claude plan or credential of
-# whoever runs tnil, so tnil asks that person once per repository, unless their own config or flag selects it too.
+# A repository that selects claude-code, anthropic or a model outside OpenRouter here runs on the Claude plan or
+# credential of whoever runs tnil, so tnil asks that person once per repository, unless their own config or flag
+# selects it too.
 # Their own budgetUsd wins over this one; without one, tnil also asks before a budgetUsd above the default.
 # llm:
 #   enabled: true
