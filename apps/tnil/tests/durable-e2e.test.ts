@@ -11,7 +11,7 @@
  *   api.anthropic.com sent to a fake Anthropic Messages server in this process;
  * - claude: the Claude harness on a fake Claude Agent SDK (fixtures/fake-llm/fake-claude-sdk.mjs) that persists and
  *   resumes its sessions.
- * All three answer with the same scripted reviewer (fixtures/fake-llm/scenario.mjs). Crashes are injected with
+ * All four answer with the same scripted reviewer (fixtures/fake-llm/scenario.mjs). Crashes are injected with
  * TNIL_CRASH_AT=<event>:<n> (arch-agent's src/crash.ts, the pipeline's crash_point), which kills the pipeline's whole
  * process group with SIGKILL. The reference swarm's Jev calls (npx jev-axi) go to a fake npx that keeps every note.
  * Skipped when depgraph's, arch-agent's or arch-reference-agent's dependencies are not installed.
