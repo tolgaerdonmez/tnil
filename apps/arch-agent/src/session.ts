@@ -17,7 +17,8 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
 import archAgentExtension from './extension.ts';
 import { installInFlightRetry } from './openrouter.ts';
-import { CLAUDE_PRICES, OPENROUTER_MAX_TOKENS, OPENROUTER_MODELS } from './providers.ts';
+import { OPENROUTER_MAX_TOKENS, OPENROUTER_MODELS } from './providers.ts';
+import { ANTHROPIC_API, ANTHROPIC_PROVIDER, anthropicBaseUrl, anthropicKeyAuth, anthropicKeyProblem } from './anthropic.ts';
 import { CLAUDE_PROVIDER, claudeModel } from './backends/claude.ts';
 import { getRun } from './run-state.ts';
 import { scopeOf } from './harness/common.ts';
@@ -39,8 +40,9 @@ let catalog: MutableModels | undefined;
 /**
  * The model catalog of this process: pi-ai's built-in providers (each reads its API key from the environment, e.g.
  * GEMINI_API_KEY), and tnil's own `openrouter-env` (OPENROUTER_API_KEY, tnil's prices, OpenRouter's in-flight 402
- * retried) and `anthropic-env` (ANTHROPIC_BASE_URL with ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY). Keys are read at
- * request time and never written.
+ * retried) and `anthropic-env` (src/anthropic.ts: Anthropic's API with ANTHROPIC_API_KEY, Anthropic's prices). pi's own
+ * `anthropic` provider is left out, so its Claude subscription login (OAuth) is never used. Keys are read at request time
+ * and never written.
  */
 export function piModels(): MutableModels {
     if (catalog) return catalog;
@@ -54,20 +56,14 @@ export function piModels(): MutableModels {
             { input: x.input, output: x.output, cacheRead: x.cacheRead, cacheWrite: 0 }, 1000000, OPENROUTER_MAX_TOKENS, { thinkingLevelMap: EFFORT })) as any,
         api: openAICompletionsApi(),
     }) as any);
-    const base = process.env.ANTHROPIC_BASE_URL?.replace(/\/+$/, '');
-    if (base) {
-        const price = (p: { input: number; output: number; cacheRead: number; cacheWrite: number }) => p;
-        m.setProvider(createProvider({
-            id: 'anthropic-env', name: `Anthropic-compatible endpoint (${base})`, baseUrl: base,
-            auth: { apiKey: envApiKeyAuth('Anthropic-compatible endpoint key', ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']) },
-            models: [
-                chat('anthropic-env', base, 'anthropic-messages', 'claude-haiku-5-5', 'Claude Haiku 5.5', price(CLAUDE_PRICES.haiku), 200000, 64000),
-                chat('anthropic-env', base, 'anthropic-messages', 'claude-sonnet-5-5', 'Claude Sonnet 5.5', price(CLAUDE_PRICES.sonnet), 200000, 64000),
-                chat('anthropic-env', base, 'anthropic-messages', 'claude-opus-5-5', 'Claude Opus 5.5', price(CLAUDE_PRICES.opus), 200000, 64000),
-            ] as any,
-            api: anthropicMessagesApi(),
-        }) as any);
-    }
+    const base = anthropicBaseUrl();
+    m.setProvider(createProvider({
+        id: ANTHROPIC_PROVIDER, name: base === ANTHROPIC_API ? 'Anthropic API' : `Anthropic-compatible endpoint (${base})`, baseUrl: base,
+        auth: { apiKey: anthropicKeyAuth() },
+        models: m.getModels('anthropic').map((x: any) => ({ ...x, provider: ANTHROPIC_PROVIDER, baseUrl: base })) as any,
+        api: anthropicMessagesApi(),
+    }) as any);
+    m.deleteProvider('anthropic');
     catalog = m;
     return m;
 }
@@ -83,6 +79,11 @@ export async function modelRuntime(modelId: string): Promise<{ runtime: any; mod
         if (!process.env.OPENROUTER_API_KEY) throw new Error(`${modelId} needs OPENROUTER_API_KEY in the environment`);
         installInFlightRetry();
     }
+    if (provider === ANTHROPIC_PROVIDER) {
+        const problem = anthropicKeyProblem();
+        if (problem) throw new Error(`${modelId}: ${problem}`);
+    }
+    if (provider === 'anthropic') throw new Error(`${modelId}: pi's own anthropic provider is not offered, so that its Claude subscription login (OAuth) is never used; run ${ANTHROPIC_PROVIDER}/${rest.join('/')} with ANTHROPIC_API_KEY instead`);
     const runtime = piModels();
     const model = runtime.getModel(provider, rest.join('/'));
     if (!model) throw new Error(`model ${modelId} not found in pi's catalog`);

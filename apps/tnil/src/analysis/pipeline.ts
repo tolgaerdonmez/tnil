@@ -17,7 +17,8 @@ import type { Graph } from '../../../depgraph/src/types.ts';
 import { TnilError, type Analysis, type AnalysisOptions, type StageInfo } from '../contract.ts';
 import { toRecommendations } from './recommend.ts';
 import { ANSWER_FILE, ASK_DIR_ENV, QUESTION_FILE, writeJsonAtomic } from '../../../arch-agent/src/backends/usage-gate.ts';
-import { describeLlm, isTrusted, providerOf, RAISED_BUDGET, resolveLlm, ROLES, trust, userConfigFile, withoutUnconfirmed, type LlmConfig, type LlmSettings } from './settings.ts';
+import { ANTHROPIC_API, anthropicBaseUrl, anthropicKeyProblem } from '../../../arch-agent/src/anthropic.ts';
+import { describeLlm, isTrusted, PROVIDERS, providerOf, RAISED_BUDGET, resolveLlm, ROLES, trust, userConfigFile, withoutUnconfirmed, type LlmConfig, type LlmSettings } from './settings.ts';
 
 /** Root of this repository, from apps/tnil/src/analysis/. */
 export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..', '..');
@@ -224,6 +225,13 @@ export function llmMissing(t: Pick<Resolved, 'name' | 'config' | 'configDir'>, s
     const used = s.reference ? ROLES.map((r) => s.models[r]) : [s.models.reviewer];
     const openrouter = used.find((m) => m.startsWith('openrouter-env/'));
     if (openrouter && !env.OPENROUTER_API_KEY) return new TnilError(`the LLM stages need OPENROUTER_API_KEY in the environment for ${openrouter} (or pass --ai-provider claude-code)`, 2);
+    const piAnthropic = used.find((m) => providerOf(m) === 'pi-anthropic');
+    if (piAnthropic) {
+        return new TnilError(`the LLM stages do not run ${piAnthropic}: tnil leaves out pi's own anthropic provider, whose login is a Claude subscription's OAuth; use anthropic-env/${piAnthropic.slice('anthropic/'.length)} with ANTHROPIC_API_KEY, or --ai-provider claude-code for the Claude plan`, 2);
+    }
+    const anthropic = used.find((m) => providerOf(m) === 'anthropic');
+    const keyProblem = anthropic ? anthropicKeyProblem(env) : null;
+    if (keyProblem) return new TnilError(`the LLM stages cannot run ${anthropic}: ${keyProblem}`, 2);
     if (!existsSync(path.join(ARCH_AGENT, 'node_modules'))) return new TnilError(`the LLM stages need arch-agent's dependencies. Run:\n  cd ${ARCH_AGENT} && npm ci`);
     if (used.some((m) => providerOf(m) === 'claude-code') && !existsSync(path.join(ARCH_AGENT, 'node_modules', '@anthropic-ai', 'claude-agent-sdk'))) {
         return new TnilError(`the claude-code provider needs the Claude Agent SDK in arch-agent's dependencies. Run:\n  cd ${ARCH_AGENT} && npm ci`);
@@ -273,7 +281,7 @@ export async function llmSettings(t: Resolved, o: AnalysisOptions, warnings: str
         if (!await confirmed(provider, what)) {
             allowed = withoutUnconfirmed(repo);
             s = resolveLlm(o.llm, allowed, user);
-            unconfirmed = `the repository's .tnil selects ${provider}, which was not confirmed${noTerminal}, so the LLM stages use ${s.provider}; pass ${claude ? '--ai-provider claude-code' : `--model ${wanted.split(', ')[0]}`} to use it`;
+            unconfirmed = `the repository's .tnil selects ${provider}, which was not confirmed${noTerminal}, so the LLM stages use ${s.provider}; pass ${(PROVIDERS as readonly string[]).includes(provider) ? `--ai-provider ${provider}` : `--model ${wanted.split(', ')[0]}`} to use it`;
             warnings.push(unconfirmed);
         }
     }
@@ -325,6 +333,13 @@ export async function runAnalysis(o: AnalysisOptions): Promise<Analysis> {
     if (llm?.reference && !process.env.TYPESAFE_API_KEY) o.log('tnil: warning: TYPESAFE_API_KEY is not set; the swarm\'s Jev filter phase needs it unless jev-axi is logged in');
     const claude = !!llm && (llm.reference ? ROLES : (['reviewer'] as const)).some((r) => providerOf(llm.models[r]) === 'claude-code');
     if (claude) o.log('tnil: the claude-code stages use the Claude Code login of this machine; on a Claude plan they draw from its usage limits, and tnil pauses and asks before paid extra usage');
+    const anthropic = !!llm && (llm.reference ? ROLES : (['reviewer'] as const)).some((r) => providerOf(llm.models[r]) === 'anthropic');
+    if (anthropic) {
+        const base = anthropicBaseUrl();
+        o.log(base === ANTHROPIC_API
+            ? 'tnil: the anthropic stages run on Anthropic\'s API with ANTHROPIC_API_KEY, billed to the key\'s Claude Console organization at API prices; they use no Claude plan login'
+            : `tnil: the anthropic stages run on the Anthropic-compatible endpoint ${base} (ANTHROPIC_BASE_URL), not on Anthropic's API`);
+    }
 
     o.log(`pipeline: analysing ${t.root}${o.lint ? ' with the linters' : ''}${llm ? ` with arch-agent's reviewers (${describeLlm(llm)}, part ${o.scope})` : ''}${llm?.reference ? ' and the reference architecture swarm' : ''}`);
     const askDir = path.join(t.workDir, 'ask');

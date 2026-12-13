@@ -42,16 +42,18 @@ a flag wins over the repository's file, which wins over yours. --reference, --ai
       --reference          also run the arch-reference-agent swarm, which designs the reference architecture; its
                            ranked fixes (with the reviewers' findings) feed Fix first (llm.reference)
       --no-reference       leave out the swarm even when the config turns it on
-      --ai-provider <p>    openrouter (default: GPT-6 Luna through OpenRouter, needs OPENROUTER_API_KEY) or
-                           claude-code (the Claude Agent SDK with this machine's Claude Code login: reviewers,
-                           mappers, finder, orchestrator and assigners Haiku 5.5, reducer Sonnet 5.5,
-                           synthesizer Opus 5.5) (llm.provider)
-      --model <p/id>       model of every LLM role, e.g. openrouter-env/openai/gpt-6-luna or
-                           claude-code/claude-sonnet-5-5 (llm.model)
+      --ai-provider <p>    openrouter (default: GPT-6 Luna through OpenRouter, needs OPENROUTER_API_KEY),
+                           claude-code (the Claude Agent SDK with this machine's Claude Code login) or
+                           anthropic (pi on Anthropic's API, needs ANTHROPIC_API_KEY); both Claude providers
+                           give reviewers, mappers, finder, orchestrator and assigners Haiku 5.5, the reducer
+                           Sonnet 5.5 and the synthesizer Opus 5.5 (llm.provider)
+      --model <p/id>       model of every LLM role, e.g. openrouter-env/openai/gpt-6-luna,
+                           claude-code/claude-sonnet-5-5 or anthropic-env/claude-sonnet-5-5 (llm.model)
       --role-model <r=p/id> model of one role (repeatable): reviewer, orchestrator, mapper, reducer, assigner,
                            finder or synthesizer (llm.models.<role>)
       --budget-usd <n>     cost cap of each LLM stage in US dollars (default 1; claude-code: 10, an API-equivalent
-                           estimate, since a Claude plan bills no dollars) (llm.budgetUsd)
+                           estimate, since a Claude plan bills no dollars; anthropic: 10, at Anthropic's API
+                           prices) (llm.budgetUsd)
       --max-parallel-subagents <n>
                            at most n LLM sessions of a stage at once (default: each stage's own, e.g. 6 reviewers,
                            15 mappers) (llm.maxParallelSubagents)
@@ -73,10 +75,16 @@ a flag wins over the repository's file, which wins over yours. --reference, --ai
   -h, --help               this usage
 
 claude-code: the run draws from the usage limits of the Claude plan this machine is signed in with (meant for
-your own use on your own machine; for a service or shared CI use an Anthropic API key, ANTHROPIC_API_KEY). When
-the next calls would bill paid extra usage, tnil pauses every Claude session and asks whether to continue; with no
-terminal the answer is no and the report is partial. A repository's .tnil that selects claude-code, or a model
-that is not openrouter-env/..., is asked about once per repository, unless your own config or a flag selects it too.
+your own use on your own machine; for a service or shared CI use the anthropic provider). When the next calls
+would bill paid extra usage, tnil pauses every Claude session and asks whether to continue; with no terminal the
+answer is no and the report is partial.
+anthropic: the run calls Anthropic's API through pi with ANTHROPIC_API_KEY (an API key of a Claude Console
+organization; never a Claude login or OAuth token) and bills that organization at API prices, not a plan's usage
+limits. Anthropic's support page (2026-10-07) says Max, Ultra and Team plans include monthly API credits for
+API-key use (named: the Agent SDK and claude -p) from the plan's linked Console organization; the Console's
+billing shows what they covered. ANTHROPIC_BASE_URL sends the requests to an Anthropic-compatible endpoint instead.
+A repository's .tnil that selects claude-code, anthropic or a model that is not openrouter-env/... is asked about
+once per repository, unless your own config or a flag selects it too.
 Your own budget (flag or config) wins over the repository's; without one, a repository budget above the default is
 asked about once per repository, and with no yes the default applies.
 

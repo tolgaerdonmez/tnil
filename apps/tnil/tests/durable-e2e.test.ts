@@ -7,6 +7,8 @@
  * each harness, with no real model:
  * - fake: the fake harness (fixtures/fake-llm/fake-harness.mjs) in place of pi-durable;
  * - pi: pi-durable, with every request to openrouter.ai sent to a fake OpenRouter server in this process;
+ * - anthropic: pi-durable on the anthropic provider (anthropic-env, ANTHROPIC_API_KEY), with every request to
+ *   api.anthropic.com sent to a fake Anthropic Messages server in this process;
  * - claude: the Claude harness on a fake Claude Agent SDK (fixtures/fake-llm/fake-claude-sdk.mjs) that persists and
  *   resumes its sessions.
  * All three answer with the same scripted reviewer (fixtures/fake-llm/scenario.mjs). Crashes are injected with
@@ -24,6 +26,8 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 // @ts-expect-error a JavaScript fixture
 import { startFakeOpenRouter } from './fixtures/fake-llm/openrouter-server.mjs';
+// @ts-expect-error a JavaScript fixture
+import { startFakeAnthropic } from './fixtures/fake-llm/anthropic-server.mjs';
 
 const APP = path.resolve(import.meta.dirname, '..');
 const BIN = path.join(APP, 'bin', 'tnil.mjs');
@@ -32,8 +36,15 @@ const NEEDS = ['depgraph', 'arch-agent', 'arch-reference-agent'].map((a) => path
 const missing = NEEDS.find((d) => !existsSync(d));
 const skip = missing ? `dependencies are not installed (${missing}); run npm ci there` : false;
 
-type HarnessName = 'fake' | 'pi' | 'claude';
-const HARNESSES: HarnessName[] = ['fake', 'pi', 'claude'];
+type HarnessName = 'fake' | 'pi' | 'claude' | 'anthropic';
+const HARNESSES: HarnessName[] = ['fake', 'pi', 'claude', 'anthropic'];
+/** pi-durable runs the pi and anthropic cases. */
+const onPi = (h: HarnessName) => h === 'pi' || h === 'anthropic';
+/** What one reviewer request (1M input tokens) costs: gpt-6-luna's price; claude-code's Haiku estimate; Haiku 5.5 on Anthropic's API, at its price above 100k input tokens. */
+const PRICE: Record<HarnessName, number> = { fake: 0.1, pi: 0.1, claude: 0.12, anthropic: 0.5 };
+/** A budget the whole review fits in (50 reviewer requests). */
+const plenty = (h: HarnessName) => (PRICE[h] * 50).toFixed(2);
+const ANTHROPIC_KEY = 'sk-ant-api03-test-only';
 
 let tmp = '';
 let repo = '';
@@ -93,11 +104,14 @@ async function waitFor<T>(what: string, get: () => T | null | undefined | false,
 
 // ---- a fake OpenRouter for the pi harness (fixtures/fake-llm/openrouter-server.mjs) ----------------------------------
 
-let fakeOr: { log: string; stallAt: number; hangUnit: string; count: number } = { log: '', stallAt: 0, hangUnit: '', count: 0 };
+type FakeState = { log: string; stallAt: number; hangUnit: string; count: number; rateLimitAt?: number; attempts?: number; rateLimited?: number; seen?: any[] };
+let fakeOr: FakeState = { log: '', stallAt: 0, hangUnit: '', count: 0 };
+let fakeAnthropic: FakeState = { log: '', stallAt: 0, hangUnit: '', count: 0 };
 
 // ---- one run of tnil check per harness -----------------------------------------------------------------------------
 
 let orUrl = '';
+let anthropicUrl = '';
 
 interface Case {
     h: HarnessName;
@@ -112,7 +126,7 @@ interface Case {
     journal(): any[];
 }
 
-function newCase(h: HarnessName, budget = '5'): Case {
+function newCase(h: HarnessName, budget = plenty(h)): Case {
     const work = path.join(tmp, `work-${h}-${++counter}`);
     const log = path.join(tmp, `requests-${h}-${counter}.jsonl`);
     const store = path.join(tmp, `claude-store-${counter}`);
@@ -120,16 +134,18 @@ function newCase(h: HarnessName, budget = '5'): Case {
         ...process.env, XDG_CACHE_HOME: path.join(tmp, 'cache'), XDG_CONFIG_HOME: path.join(tmp, 'config'), NO_COLOR: '1',
         NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import ${PRELOAD}`.trim(), PIPELINE_TRACE: '0', FAKE_LLM_LOG: log,
     };
-    for (const k of ['CI', 'OPENROUTER_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'TYPESAFE_API_KEY', 'FAKE_OPENROUTER_URL', 'FAKE_HARNESS', 'FAKE_CLAUDE_STORE', 'TNIL_CRASH_AT', 'FAKE_HANG_UNIT', 'FAKE_PLAN_LIMIT_AT']) delete env[k];
+    for (const k of ['CI', 'OPENROUTER_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'TYPESAFE_API_KEY', 'FAKE_OPENROUTER_URL', 'FAKE_ANTHROPIC_URL', 'FAKE_HARNESS', 'FAKE_CLAUDE_STORE', 'TNIL_CRASH_AT', 'FAKE_HANG_UNIT', 'FAKE_PLAN_LIMIT_AT']) delete env[k];
     if (h === 'fake') Object.assign(env, { FAKE_HARNESS: '1', OPENROUTER_API_KEY: 'sk-or-test-only' });
     if (h === 'pi') Object.assign(env, { OPENROUTER_API_KEY: 'sk-or-test-only', FAKE_OPENROUTER_URL: orUrl });
     if (h === 'claude') Object.assign(env, { FAKE_CLAUDE_STORE: store });
+    if (h === 'anthropic') Object.assign(env, { ANTHROPIC_API_KEY: ANTHROPIC_KEY, FAKE_ANTHROPIC_URL: anthropicUrl });
     const args = ['check', repo, '--json', '--no-preview', '--top', 'all', '--min-score', '0', '--max-parallel-subagents', '1', '--out', work, '--budget-usd', budget,
-        ...(h === 'claude' ? ['--ai-provider', 'claude-code'] : [])];
+        ...(h === 'claude' ? ['--ai-provider', 'claude-code'] : h === 'anthropic' ? ['--ai-provider', 'anthropic'] : [])];
     const c: Case = {
         h, work, log, store, env, args,
         run(extraArgs = [], extraEnv = {}, onStart) {
-            if (h === 'pi') { fakeOr.log = log; fakeOr.hangUnit = String(extraEnv.FAKE_HANG_UNIT ?? ''); fakeOr.stallAt = Number(extraEnv.FAKE_STALL_AT ?? 0); fakeOr.count = 0; }
+            const fake = h === 'pi' ? fakeOr : h === 'anthropic' ? fakeAnthropic : null;
+            if (fake) Object.assign(fake, { log, hangUnit: String(extraEnv.FAKE_HANG_UNIT ?? ''), stallAt: Number(extraEnv.FAKE_STALL_AT ?? 0), count: 0, rateLimitAt: Number(extraEnv.FAKE_RATE_LIMIT_AT ?? 0), attempts: 0, rateLimited: 0, seen: [] });
             const a = [...args];
             for (let i = 0; i < extraArgs.length; i++) {
                 const k = a.indexOf(extraArgs[i]);
@@ -199,6 +215,7 @@ async function resumeToEnd(c: Case, extraArgs: string[] = [], extraEnv: NodeJS.P
 
 describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
     let server: Server | null = null;
+    let anthropicServer: Server | null = null;
     before(async () => {
         tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'tnil-durable-')));
         makeRepo();
@@ -206,10 +223,13 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
         server = s.server;
         fakeOr = s.state;
         orUrl = s.url;
+        const a = await startFakeAnthropic();
+        anthropicServer = a.server;
+        fakeAnthropic = a.state;
+        anthropicUrl = a.url;
     });
     after(() => {
-        server?.closeAllConnections();
-        server?.close();
+        for (const s of [server, anthropicServer]) { s?.closeAllConnections(); s?.close(); }
         if (tmp) rmSync(tmp, { recursive: true, force: true });
     });
 
@@ -229,7 +249,7 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 baselines.set(h, { outputs: out, requests: c.requests().length, alpha: c.requests().filter((x) => x.unit === 'alpha').length, calls: cost.total.calls, cost: cost.total.cost });
                 // D18: the harness's store is in the stage's output directory; Claude's sessions stay where Claude Code keeps them.
                 const agentDir = path.join(c.work, 'pipeline', 'agent');
-                if (h === 'pi') assert.ok(existsSync(path.join(agentDir, 'sessions.sqlite')));
+                if (onPi(h)) assert.ok(existsSync(path.join(agentDir, 'sessions.sqlite')));
                 if (h === 'fake') assert.ok(existsSync(path.join(agentDir, 'fake-harness.jsonl')));
                 if (h === 'claude') {
                     // Kept, titled and tagged, in their own entry: cwd <repo>/.tnil (D18 as the captain decided it).
@@ -270,7 +290,7 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 assert.ok(!after.some((x) => x.unit === 'alpha'), `alpha was reviewed again: ${JSON.stringify(after)}`);
                 assert.match(r.stderr, /resuming run run-\S+ \(finished before the interruption: depgraph\)/);
                 const agentLog = readFileSync(path.join(c.work, 'pipeline', 'logs', 'arch-agent.log'), 'utf8');
-                assert.match(agentLog, /resumed: 1 units, 0 sessions continued, \d+ tool calls replayed, \$0\.\d+ spent before/);
+                assert.match(agentLog, /resumed: 1 units, 0 sessions continued, \d+ tool calls replayed, \$\d+\.\d+ spent before/);
                 const run = c.agent('run.json');
                 assert.deepEqual(run.review.map((x: any) => [x.unit, x.status, !!x.restored]), [['alpha', 'done', true], ['beta', 'done', false], ['gamma', 'done', false]]);
                 assert.equal(run.resumed.units, 1);
@@ -325,7 +345,7 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
 
             test('D8 a budget stop is resumable: the same budget sends nothing more, a higher one finishes, nothing is counted twice', async () => {
                 const base = baselines.get(h)!;
-                const price = h === 'claude' ? 0.12 : 0.1;
+                const price = PRICE[h];
                 const budget = (price * 3.5).toFixed(2);
                 const c = newCase(h, budget);
                 const first = await c.run();
@@ -340,7 +360,7 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 assert.equal(second.code, 0, second.stderr);
                 assert.equal(c.requests().length, n1, 'a resume with the budget used up sends nothing');
                 // A higher budget: the review finishes where it stopped.
-                await resumeToEnd(c, ['--budget-usd', '5']);
+                await resumeToEnd(c, ['--budget-usd', plenty(h)]);
                 assert.deepEqual(outputs(c), base.outputs);
                 const cost = c.agent('cost.json');
                 assert.equal(cost.total.calls, c.requests().length, 'every request is counted once across the resumes');
@@ -349,12 +369,12 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
 
             test('D8 a prompt whose last answer reaches the budget is finished: the resume does not send it again', async () => {
                 const base = baselines.get(h)!;
-                const price = h === 'claude' ? 0.12 : 0.1;
+                const price = PRICE[h];
                 // The budget is reached by the final answer of alpha's first prompt (its follow-up is one more request).
                 const c = newCase(h, (price * (base.alpha - 1.5)).toFixed(2));
                 assert.equal((await c.run()).code, 0);
                 assert.equal(c.requests().length, base.alpha - 1);
-                await resumeToEnd(c, ['--budget-usd', '5']);
+                await resumeToEnd(c, ['--budget-usd', plenty(h)]);
                 assert.deepEqual(outputs(c), base.outputs);
                 assert.equal(c.requests().length, base.requests, JSON.stringify(c.requests()));
                 // The resumed session's earlier usage is not counted again.
@@ -362,7 +382,7 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
             });
 
             test('D2/D15 a review the resume continues is ranked again by the reference swarm; its other phases are kept', async () => {
-                const price = h === 'claude' ? 0.12 : 0.1;
+                const price = PRICE[h];
                 const c = newCase(h, (price * 3.5).toFixed(2));
                 const env = { FAKE_FINDING_UNIT: 'gamma', PATH: `${fakeJev()}${path.delimiter}${process.env.PATH}` };
                 // The fake OpenRouter of the pi harness answers in this process.
@@ -376,13 +396,19 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                     const cites = (id: string) => ranked().some((x: any) => x.id === id || x.arch_agent_ids?.includes(id));
                     assert.ok(!c.agent('findings.json').some((f: any) => f.title === 'A problem in gamma'), 'the budget stopped the review before gamma');
                     const before = c.requests().length;
-                    await resumeToEnd(c, ['--reference', '--budget-usd', '5'], env);
+                    await resumeToEnd(c, ['--reference', '--budget-usd', plenty(h)], env);
                     const found = c.agent('findings.json').find((f: any) => f.title === 'A problem in gamma');
                     assert.ok(found, 'the resumed review recorded its finding');
                     assert.ok(cites(found.id), `the ranking misses ${found.id}: ${JSON.stringify(ranked())}`);
                     assert.equal(readJson(path.join(c.work, 'pipeline', 'manifest.json')).outputs.agent_findings, path.join(c.work, 'pipeline', 'reference', 'ranked.json'));
                     const swarm = c.requests().slice(before).map((x) => String(x.unit)).filter((u) => !['alpha', 'beta', 'gamma'].includes(u));
                     assert.deepEqual([...new Set(swarm)], ['synthesizer']);
+                    if (h === 'anthropic') {
+                        // Each role on its model: Haiku 5.5 for the reviewers, mappers and finder, Sonnet 5.5 for the reducer, Opus 5.5 for the synthesizer.
+                        const models = (unit: string) => [...new Set(c.requests().filter((x) => String(x.unit).startsWith(unit)).map((x: any) => x.model))];
+                        assert.deepEqual(['alpha', 'mapper-', 'reducer', 'finder', 'synthesizer'].map(models),
+                            [['claude-haiku-5-5'], ['claude-haiku-5-5'], ['claude-sonnet-5-5'], ['claude-haiku-5-5'], ['claude-opus-5-5']]);
+                    }
                 } finally {
                     delete process.env.FAKE_FINDING_UNIT;
                 }
@@ -419,7 +445,9 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 const before = c.requests().length;
                 const other = h === 'claude'
                     ? await c.run(['--resume', '--ai-provider', 'openrouter'], { OPENROUTER_API_KEY: 'sk-or-test-only' })
-                    : await c.run(['--resume', '--model', 'openrouter-env/openai/gpt-6-sol']);
+                    : h === 'anthropic'
+                        ? await c.run(['--resume', '--model', 'anthropic-env/claude-sonnet-5-5'])
+                        : await c.run(['--resume', '--model', 'openrouter-env/openai/gpt-6-sol']);
                 assert.equal(other.code, 2, other.stderr);
                 assert.match(other.stderr, /--resume: run run-\S+ ran with other settings/);
                 assert.equal(c.requests().length, before);
@@ -450,18 +478,69 @@ describe('durable tnil check', { skip, timeout: 1_800_000 }, () => {
                 });
             }
 
-            if (h === 'pi') {
+            if (h === 'anthropic') {
+                test('anthropic: only the API key goes out, never a Claude login, and the cost is priced at Anthropic\'s API prices', async () => {
+                    const base = baselines.get(h)!;
+                    const c = newCase(h);
+                    const r = await c.run();
+                    assert.equal(r.code, 0, r.stderr);
+                    assert.match(r.stderr, /the anthropic stages run on Anthropic's API with ANTHROPIC_API_KEY/);
+                    const seen = fakeAnthropic.seen!;
+                    assert.equal(seen.length, base.requests);
+                    for (const s of seen) {
+                        assert.match(s.path, /^\/v1\/messages/);
+                        assert.equal(s.apiKey, ANTHROPIC_KEY);
+                        assert.equal(s.authorization, null, 'no bearer token');
+                        assert.doesNotMatch(s.beta, /oauth|claude-code/, 'no Claude Code identity');
+                        assert.doesNotMatch(s.userAgent, /claude-cli/, 'no Claude Code identity');
+                    }
+                    // Every reviewer request is 1M input tokens of Haiku 5.5: $0.50 at Anthropic's price above 100k input tokens.
+                    const cost = c.agent('cost.json');
+                    assert.equal(cost.total.calls, base.requests);
+                    assert.ok(Math.abs(cost.total.cost - PRICE.anthropic * base.requests) < 1e-6, `cost ${cost.total.cost} for ${base.requests} requests`);
+                });
+
+                test('anthropic: a 429 is retried; the run finishes, the answered request is counted once and the refused attempt costs nothing', async () => {
+                    const base = baselines.get(h)!;
+                    const c = newCase(h);
+                    const r = await c.run([], { FAKE_RATE_LIMIT_AT: '2' });
+                    assert.equal(r.code, 0, r.stderr);
+                    assert.equal(fakeAnthropic.rateLimited, 1);
+                    assert.deepEqual(outputs(c), base.outputs);
+                    assert.equal(c.requests().length, base.requests);
+                    // The refused attempt is journaled like every finished provider message, as a call of no tokens and $0.
+                    const cost = c.agent('cost.json');
+                    assert.equal(cost.total.calls, base.requests + 1);
+                    assert.ok(Math.abs(cost.total.cost - base.cost) < 1e-9, `cost ${cost.total.cost}, baseline ${base.cost}`);
+                });
+
+                test('anthropic: a Claude subscription OAuth token, or no key, stops the run before any request', async () => {
+                    const cases: [string, RegExp][] = [
+                        ['sk-ant-oat01-test-only', /ANTHROPIC_API_KEY holds a Claude subscription OAuth token/],
+                        ['', /ANTHROPIC_API_KEY is not set in the environment/],
+                    ];
+                    for (const [key, why] of cases) {
+                        const c = newCase(h);
+                        const r = await c.run([], { ANTHROPIC_API_KEY: key });
+                        assert.equal(r.code, 2, r.stderr);
+                        assert.match(r.stderr, why);
+                        assert.equal(fakeAnthropic.seen!.length, 0, 'nothing was sent');
+                    }
+                });
+            }
+
+            if (onPi(h)) {
                 test('D8/D4 a prompt a resume continued is not continued again by the next resume', async () => {
                     const base = baselines.get(h)!;
                     // The budget stops alpha's first prompt after one request.
-                    const stopped = async () => { const c = newCase(h, '0.05'); assert.equal((await c.run()).code, 0); return c; };
+                    const stopped = async () => { const c = newCase(h, (PRICE[h] / 2).toFixed(2)); assert.equal((await c.run()).code, 0); return c; };
                     const once = await stopped();
-                    await resumeToEnd(once, ['--budget-usd', '5']);
+                    await resumeToEnd(once, ['--budget-usd', plenty(h)]);
                     // The next resume is killed in that prompt's continuation, or in the follow-up after it.
                     for (const kill of ['llm_start:2', `llm_start:${base.alpha}`]) {
                         const c = await stopped();
-                        assertCrashed(c, await c.run(['--resume', '--budget-usd', '5'], { TNIL_CRASH_AT: kill }));
-                        await resumeToEnd(c, ['--budget-usd', '5']);
+                        assertCrashed(c, await c.run(['--resume', '--budget-usd', plenty(h)], { TNIL_CRASH_AT: kill }));
+                        await resumeToEnd(c, ['--budget-usd', plenty(h)]);
                         assert.deepEqual(outputs(c), base.outputs, kill);
                         assert.equal(c.requests().length, once.requests().length, `${kill}: ${JSON.stringify(c.requests())}`);
                     }

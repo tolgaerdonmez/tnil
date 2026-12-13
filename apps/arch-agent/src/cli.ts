@@ -86,7 +86,8 @@ eval      score analyze runs against analysis/goldens/<repo>/ (recall, serious-i
                        (fast-jev-compaction-pi; needs TYPESAFE_API_KEY, else pi's summary on the same model); 0 = off (default)
   --keep-recent N      tokens of the newest context a compaction keeps untouched (default 12000)
   --model P/ID         model (default openrouter-env/openai/gpt-6-luna, needs OPENROUTER_API_KEY; claude-code/<model>
-                       runs on the Claude Agent SDK with this machine's Claude Code login)
+                       runs on the Claude Agent SDK with this machine's Claude Code login; anthropic-env/<model> on
+                       Anthropic's API with ANTHROPIC_API_KEY)
   --thinking LEVEL     off..max (default: high for rules, medium for reviewers)
   --budget-usd N       stop when the LLM cost reaches N dollars (default 1; for claude-code an API-equivalent estimate)
   --budget-tokens N    stop when the run used N tokens (default 40000000)

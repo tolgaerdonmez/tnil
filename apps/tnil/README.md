@@ -74,10 +74,10 @@ Options of `check`:
 | `--lint-findings <file>` | none | Use an existing lint `findings.json` instead of running the aggregator |
 | `--no-llm` | LLM stages on | Leave out the LLM stages (arch-agent's reviewers and the swarm) |
 | `--reference`, `--no-reference` | off | Run the arch-reference-agent swarm after the review; its ranked list (the reviewers' findings merged with the gaps to the reference architecture) feeds Fix first |
-| `--ai-provider <p>` | `openrouter` | `openrouter` (pi, GPT-6 Luna through OpenRouter) or `claude-code` (the Claude Agent SDK with this machine's Claude Code login); see [LLM stages](#llm-stages) |
-| `--model <provider/id>` | the provider's | Model of every LLM role, e.g. `openrouter-env/openai/gpt-6-luna` or `claude-code/claude-sonnet-5-5` |
+| `--ai-provider <p>` | `openrouter` | `openrouter` (pi, GPT-6 Luna through OpenRouter), `claude-code` (the Claude Agent SDK with this machine's Claude Code login) or `anthropic` (pi on Anthropic's API with `ANTHROPIC_API_KEY`); see [LLM stages](#llm-stages) |
+| `--model <provider/id>` | the provider's | Model of every LLM role, e.g. `openrouter-env/openai/gpt-6-luna`, `claude-code/claude-sonnet-5-5` or `anthropic-env/claude-sonnet-5-5` |
 | `--role-model <role>=<provider/id>` | the provider's | Model of one role (repeatable): `reviewer`, `orchestrator`, `mapper`, `reducer`, `assigner`, `finder`, `synthesizer` |
-| `--budget-usd <n>` | `1` (`claude-code`: `10`) | Cost cap of each LLM stage (the review and the swarm each get it); for `claude-code` an API-equivalent estimate |
+| `--budget-usd <n>` | `1` (`claude-code`, `anthropic`: `10`) | Cost cap of each LLM stage (the review and the swarm each get it); for `claude-code` an API-equivalent estimate |
 | `--max-parallel-subagents <n>` | each stage's own | At most n LLM sessions of a stage at once (the review's default is 6 reviewers, the swarm's 15 mappers and 4 assigners) |
 | `--scope <part>` | `server` | Part of the modules file the LLM stages review |
 | `--history-months <n>` | `12` | Git history window; `0` turns history off |
@@ -107,7 +107,7 @@ An unknown key or a wrong type in either file is an error (exit 2).
 llm:
   enabled: true                 # false: like --no-llm
   reference: false              # true: like --reference
-  provider: openrouter          # or claude-code (--ai-provider)
+  provider: openrouter          # or claude-code, anthropic (--ai-provider)
   model: openrouter-env/openai/gpt-6-luna   # every role (--model)
   models:                       # one role (--role-model); reviewer, orchestrator, mapper, reducer, assigner, finder, synthesizer
     synthesizer: openrouter-env/openai/gpt-6-sol
@@ -115,27 +115,34 @@ llm:
   maxParallelSubagents: 4       # (--max-parallel-subagents)
 ```
 
-A model belongs to the provider its id names: `openrouter-env/...` is openrouter, `claude-code/...` is claude-code, and any other id (`anthropic/...`) is its own provider, run on pi with your credential for it and reported under its name (pi's own `openrouter/...` as `pi-openrouter`); a configured model of another provider than the one in use is left out with a note, while a `--model` or `--role-model` flag of another provider is a usage error (exit 2).
+A model belongs to the provider its id names: `openrouter-env/...` is openrouter, `claude-code/...` is claude-code, `anthropic-env/...` is anthropic, and any other id (`google/...`) is its own provider, run on pi with your credential for it and reported under its name (pi's own `openrouter/...` as `pi-openrouter`; pi's own `anthropic/...` is `pi-anthropic` and never runs, see below); a configured model of another provider than the one in use is left out with a note, while a `--model` or `--role-model` flag of another provider is a usage error (exit 2).
 `--reference`, `--ai-provider`, `--model` and `--role-model` turn the LLM stages on even where a file says `enabled: false`.
 A file's `budgetUsd` counts only when the run uses the provider that file selects (a file that selects none takes the one below it: your config, then the default); otherwise, for example with `--ai-provider` or an unconfirmed claude-code, the provider's default budget applies unless a flag or another file sets one for it.
-When neither a flag nor your config sets the budget and the repository's file asks for more than the provider's default per stage ($1; claude-code $10), tnil asks once per repository on the terminal and remembers a yes; with no terminal, or after a no, the default applies. The repository's choice of model stays.
+When neither a flag nor your config sets the budget and the repository's file asks for more than the provider's default per stage ($1; claude-code and anthropic $10), tnil asks once per repository on the terminal and remembers a yes; with no terminal, or after a no, the default applies. The repository's choice of model stays.
 The progress output names the provider, the models and the budget in use, and the JSON report's `options.aiProvider` says which provider ran (`null` when no LLM stage ran).
 
 | Provider | Models | Budget per stage | Needs |
 | --- | --- | --- | --- |
 | `openrouter` (default) | every role `openrouter-env/openai/gpt-6-luna` | $1 | `OPENROUTER_API_KEY` |
 | `claude-code` | reviewers, mappers, finder, orchestrator, assigners `claude-haiku-5-5`; reducer `claude-sonnet-5-5`; synthesizer `claude-opus-5-5` | $10, an API-equivalent estimate | a Claude Code login on this machine (`claude auth login`) |
+| `anthropic` | the same roles on `anthropic-env/claude-haiku-5-5`, `anthropic-env/claude-sonnet-5-5` and `anthropic-env/claude-opus-5-5` | $10, at Anthropic's API prices | `ANTHROPIC_API_KEY`, an API key of a Claude Console organization |
 
 **OpenRouter.** OpenRouter reserves each request's worst-case cost (its input plus the 128k output tokens it may return) from the key's in-flight budget. A `402 in_flight_budget_exhausted` is retried after its `Retry-After`, and before the run tnil reads the key's remaining limit: it warns when the stage budget is above it and lowers the number of parallel sessions so that their worst-case holds fit in half of it ([arch-agent](../arch-agent/README.md#openrouter-default)).
 
 **claude-code.** The stages run on the Claude Agent SDK with the Claude Code login of this machine; tnil never reads or stores a Claude credential.
 If you are signed in with a Claude plan, the run draws from your plan's usage limits; this is meant for your own use on your own machine.
-If you run tnil for other people, as a service or in shared CI, use an Anthropic API key (`ANTHROPIC_API_KEY`) instead: Anthropic does not allow products to offer claude.ai login without its approval.
+If you run tnil for other people, as a service or in shared CI, use the `anthropic` provider (an Anthropic API key) instead: Anthropic does not allow products to offer claude.ai login without its approval.
 The sessions are isolated from your Claude Code setup (no built-in tools, settings files, CLAUDE.md or memory; only tnil's own tools), model ids are full (`claude-haiku-5-5`, never an alias or Fable) and no fallback model is set.
 Cost is the SDK's API-equivalent estimate: on a plan it weighs usage rather than bills it, and the stage budget caps it like a bill.
 When the next calls would bill paid extra usage (usage credits), tnil pauses every Claude session and asks on the terminal whether to continue; with no terminal the answer is no, and the run ends with a partial report, as after a budget stop. A plan limit reached with no extra usage stops the run the same way, without waiting for the reset.
 
-**A repository's `.tnil` and your credentials.** A repository's file alone must not put a run on your Claude plan or send its code out on another credential of yours: when only the repository's `llm:` selects claude-code, or names a model that is not `openrouter-env/...`, tnil asks once per repository and provider on the terminal and remembers a yes (in `${XDG_CONFIG_HOME:-~/.config}/tnil/trusted-repositories.json`). With no terminal, or after a no, the run leaves out those choices and the budget written for them, and uses the rest of the repository's `llm:`, else yours, else GPT-6 Luna. No question is asked when your own config or a flag selects that provider too, be it as the provider, the model or one role's model (`llm.models.<role>`, `--role-model`).
+**anthropic.** The stages run on pi, like the default, and call Anthropic's API (Messages) with `ANTHROPIC_API_KEY` from the environment: an API key of a [Claude Console](https://console.anthropic.com) organization. tnil reads it at request time and never writes it; it never uses a Claude login or pi's stored credentials. pi's own `anthropic` provider is left out, since its login is a Claude subscription's OAuth, which pi sends as Claude Code. For the same reason a Claude subscription OAuth token (`sk-ant-oat...`) in `ANTHROPIC_API_KEY` is refused before any request (exit 2).
+The requests bill the key's organization at Anthropic's API prices, which are also the prices tnil counts against the budget (from pi's catalog of Anthropic's models), so `cost.json` is close to the bill rather than an estimate. They do not use a Claude plan's usage limits.
+Anthropic's [support page](https://support.claude.com/en/articles/15036540) (update of 2026-10-07) says that Claude Max, Ultra and Team plans now include monthly API credits, which cover Claude Agent SDK and `claude -p` usage with an API key from the plan's linked Claude Console organization. tnil's calls are ordinary API calls with such a key; how much of them the credit covers is up to Anthropic's billing and shown on the Console's billing page, which tnil does not read.
+How it differs from claude-code: claude-code runs the Claude Agent SDK on this machine's Claude Code login and draws from the plan's usage limits (5-hour and weekly), with a pause before paid extra usage; anthropic runs pi on an API key and spends API money (or credit), with a stage budget in real dollars and no plan limits. Every pi extension of tnil runs unchanged on it, and its sessions are pi-durable's, so `--resume` works as for the default.
+Rate limits (429) and overloaded responses are retried by pi. `ANTHROPIC_BASE_URL` sends the requests to an Anthropic-compatible endpoint (a proxy or gateway) instead of Anthropic's API; there `ANTHROPIC_AUTH_TOKEN` works as the key too.
+
+**A repository's `.tnil` and your credentials.** A repository's file alone must not put a run on your Claude plan or send its code out on another credential of yours: when only the repository's `llm:` selects claude-code or anthropic, or names a model that is not `openrouter-env/...`, tnil asks once per repository and provider on the terminal and remembers a yes (in `${XDG_CONFIG_HOME:-~/.config}/tnil/trusted-repositories.json`). With no terminal, or after a no, the run leaves out those choices and the budget written for them, and uses the rest of the repository's `llm:`, else yours, else GPT-6 Luna. No question is asked when your own config or a flag selects that provider too, be it as the provider, the model or one role's model (`llm.models.<role>`, `--role-model`).
 
 ### Durable runs
 
